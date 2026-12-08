@@ -19,6 +19,7 @@ from testcore.protocol import RESPParser
 DRYRUN_PATH = "dryrun"
 
 SESSION_1 = 1
+CTX = {"session_id": SESSION_1}   # the lock owner: lifecycle commands require it
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +92,7 @@ class TestInstrumentInitCommand:
     @pytest.mark.asyncio
     async def test_init_basic(self):
         await add_and_lock("vsg", ["FREQ", "POWER"])
-        response = await handle_instrument_init(["vsg"])
+        response = await handle_instrument_init(["vsg"], CTX)
         assert response == b'+OK\r\n'
 
         inst = get_registry().get("vsg")
@@ -103,19 +104,19 @@ class TestInstrumentInitCommand:
         config_file.write_text("test config")
 
         await add_and_lock("vsg", ["FREQ"])
-        response = await handle_instrument_init(["vsg", str(config_file)])
+        response = await handle_instrument_init(["vsg", str(config_file)], CTX)
         assert response == b'+OK\r\n'
 
     @pytest.mark.asyncio
     async def test_init_on_idle_returns_error(self):
         """INIT on IDLE instrument returns -IDLE error."""
         await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_init(["vsg"])
+        response = await handle_instrument_init(["vsg"], CTX)
         assert b'-IDLE' in response
 
     @pytest.mark.asyncio
     async def test_init_wrong_args(self):
-        response = await handle_instrument_init([])
+        response = await handle_instrument_init([], CTX)
         assert response.startswith(b'-ERR')
 
 
@@ -125,7 +126,7 @@ class TestInstrumentInfoCommand:
     @pytest.mark.asyncio
     async def test_info_basic(self):
         await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
         response = await handle_instrument_info(["vsg"])
 
         parser = RESPParser()
@@ -180,7 +181,7 @@ class TestInstrumentResourcesCommand:
     @pytest.mark.asyncio
     async def test_resources_after_init(self):
         await add_and_lock("vsg", ["FREQ", "POWER"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
 
         response = await handle_instrument_resources(["vsg"])
         parser = RESPParser()
@@ -208,7 +209,7 @@ class TestInstrumentResetCommand:
         inst = get_registry().get("vsg")
         inst.state = InstrumentState.FAULT
 
-        response = await handle_instrument_reset(["vsg"])
+        response = await handle_instrument_reset(["vsg"], CTX)
         assert response == b'+OK\r\n'
         assert inst.state == InstrumentState.LOCKED
         assert inst.lock_owner == SESSION_1
@@ -216,9 +217,9 @@ class TestInstrumentResetCommand:
     @pytest.mark.asyncio
     async def test_reset_from_ready_error(self):
         await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
 
-        response = await handle_instrument_reset(["vsg"])
+        response = await handle_instrument_reset(["vsg"], CTX)
         assert response.startswith(b'-')
 
 
@@ -228,7 +229,7 @@ class TestAlignCommand:
     @pytest.mark.asyncio
     async def test_align_basic(self):
         await add_and_lock("vsg", ["FREQ"])
-        response = await handle_align(["vsg"])
+        response = await handle_align(["vsg"], CTX)
         assert response == b'+OK\r\n'
 
         inst = get_registry().get("vsg")
@@ -238,7 +239,7 @@ class TestAlignCommand:
     async def test_align_on_idle_returns_error(self):
         """ALIGN on IDLE returns -IDLE error."""
         await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_align(["vsg"])
+        response = await handle_align(["vsg"], CTX)
         assert b'-IDLE' in response
 
     @pytest.mark.asyncio
@@ -246,7 +247,7 @@ class TestAlignCommand:
         await add_and_lock("vsg", ["FREQ"])
         await add_and_lock("sa", ["SPAN"])
 
-        response = await handle_align(["vsg", "sa"])
+        response = await handle_align(["vsg", "sa"], CTX)
         assert response == b'+OK\r\n'
 
         registry = get_registry()
@@ -255,7 +256,7 @@ class TestAlignCommand:
 
     @pytest.mark.asyncio
     async def test_align_wrong_args(self):
-        response = await handle_align([])
+        response = await handle_align([], CTX)
         assert response.startswith(b'-ERR')
 
 
@@ -298,7 +299,7 @@ class TestInstrumentPingCommand:
     async def test_ping_ready(self):
         """IPING works on READY instrument."""
         await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
         response = await handle_instrument_ping(["vsg"])
         assert not response.startswith(b'-')
 
@@ -331,7 +332,7 @@ class TestInstrumentWaitCommand:
     async def test_wait_ready(self):
         """IWAIT works on READY instrument."""
         await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
         response = await handle_instrument_wait(
             ["vsg"], {"session_id": SESSION_1})
         assert response == b'+OK\r\n'
@@ -356,7 +357,7 @@ class TestInstrumentWaitCommand:
     async def test_wait_wrong_owner_returns_error(self):
         """IWAIT by non-owner returns LOCKED error."""
         await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"])
+        await handle_instrument_init(["vsg"], CTX)
         response = await handle_instrument_wait(
             ["vsg"], {"session_id": 999})
         assert b'-LOCKED' in response

@@ -337,9 +337,11 @@ IADD ──→ IDLE ──→ ILOCK ──→ LOCKED ──→ IINIT ──→ R
 
 Key behaviors:
 - All resource access requires lock. Only the lock holder can IREAD/IWRITE/IRAW.
+- **Lifecycle commands require the lock too.** Only the lock holder can IINIT, IALIGN, IRESET and IUNWATCH an instrument. IREMOVE is refused while another session holds the lock.
 - **IUNLOCK → IDLE**: Calls `safe_state()`, clears owner. Next client must ILOCK + IINIT.
 - **IALIGN**: Accepts current instrument state without re-initialization. `LOCKED → READY`.
 - **Disconnect cleanup**: `safe_state()` called on all owned instruments, state → IDLE.
+- **If `safe_state()` fails** the instrument is not safe and goes to `FAULT`. On `IUNLOCK` the lock is **kept**, so the owner can `IRESET` and unlock again. On a disconnect the owner is gone, so the lock is released: any client can `ILOCK` the faulted instrument and recover it with `IRESET`. An instrument without owner can always be locked, whatever its state.
 
 ### Key-Value Store
 
@@ -558,10 +560,10 @@ IINFO psu  →  ... health_interval: 10  health_failures: 0 ...
 ```
 
 #### IREMOVE name
-Calls `safe_state()`, `disconnect()`. Releases any lock. Removes from registry.
+Calls `safe_state()`, `disconnect()`. Removes from registry. Allowed to the lock holder, or to anyone when the instrument is not locked; returns `-LOCKED` while another session holds the lock.
 
 #### IINIT name [config_file_path] [TST]
-**Requires `LOCKED` or `READY`.** Full instrument initialization: `*RST` + `*CLS`. Optional config file (driver-proprietary format). Optional `TST` flag runs `*TST?` self-test. Calls `init()`, then `discover()` to populate resources. State → `READY`.
+**Requires lock (owner only) and `LOCKED` or `READY`.** Full instrument initialization: `*RST` + `*CLS`. Optional config file (driver-proprietary format). Optional `TST` flag runs `*TST?` self-test. Calls `init()`, then `discover()` to populate resources. State → `READY`.
 ```
 IINIT awg                          →  +OK
 IINIT awg ./configs/awg_setup.cfg  →  +OK
@@ -578,10 +580,10 @@ Returns array of all instrument names.
 Returns resource list from `discover()`.
 
 #### IRESET name
-Resets an instrument in `UNRESPONSIVE`/`FAULT` state. Requires owner. Reconnects. State → `LOCKED`.
+Resets an instrument in `UNRESPONSIVE`/`FAULT` state. **Requires lock (owner only)**: a faulted instrument nobody owns must be locked first with `ILOCK`. Reconnects. State → `LOCKED`; the lock is kept.
 
 #### IALIGN instrument [instrument ...]
-**Requires `LOCKED`.** Accepts current state without re-initialization. `LOCKED → READY`. Refreshes resource list.
+**Requires lock (owner only) and `LOCKED`.** Accepts current state without re-initialization. `LOCKED → READY`. Refreshes resource list. With several names, all are checked before any is aligned.
 
 #### DRIVER LIST
 Returns array of registered driver module names.
@@ -641,17 +643,17 @@ IREAD awg CH1:FREQ     →  "1000000.0"
 ### Lock Commands
 
 #### ILOCK instrument [instrument ...]
-Acquires exclusive access. Atomic all-or-nothing when locking multiple instruments. `IDLE → LOCKED`.
+Acquires exclusive access. Atomic all-or-nothing when locking multiple instruments. `IDLE → LOCKED`. An instrument without owner can always be locked: if it is in `FAULT` or `UNRESPONSIVE` the lock does not change its state, and the new owner recovers it with `IRESET`.
 ```
 ILOCK awg psu             →  +OK
 ILOCK awg                 →  -LOCKED awg owned by session 3
 ```
 
 #### IUNLOCK instrument [instrument ...]
-Releases locks. Calls `safe_state()` on each. State → `IDLE`. Only the owner can unlock.
+Releases locks. Calls `safe_state()` on each. State → `IDLE`. Only the owner can unlock: every name is checked first, and if one is not locked by the caller nothing is released. Then **every** instrument gets its `safe_state()`: if it fails on one, the others are still made safe and released, and the reply is `-FAULT <name> safe_state failed: …; lock kept, requires IRESET` (the failed instrument is in `FAULT` and still locked by the caller).
 
 #### IUNLOCK ALL
-Releases all locks held by the current session.
+Releases all locks held by the current session. If `safe_state()` fails on some instruments, the others are still released and the reply is `-FAULT <names> safe_state failed; lock kept, requires IRESET`.
 
 #### ILOCKED
 Returns all currently held locks with instrument name and owning session.
@@ -733,7 +735,7 @@ Each poll:
 3. Checks thresholds — if violated: `safe_state()` → `FAULT` → MEAS `GUARD_FAULT`
 
 #### IUNWATCH name resource | name ALL | ALL
-Stops one or more watch guards. The stopped resource's MEAS entry is marked `STALE`.
+Stops one or more watch guards. **Requires lock (owner only)**; `IUNWATCH ALL` acts on the caller's instruments. The stopped resource's MEAS entry is marked `STALE`.
 ```
 IUNWATCH psu VOLTAGE     →  +OK   (stop one resource)
 IUNWATCH psu ALL         →  +OK   (stop all watches on psu)
@@ -750,7 +752,7 @@ IWATCHES psu      →  ["psu:VOLTAGE 500ms MIN=3.0 MAX=3.6", "psu:CURRENT 200ms"
 #### Watch lifecycle
 - **IUNLOCK** — stops all watches on the instrument before releasing the lock
 - **IREMOVE** — stops all watches before disconnecting the driver
-- **IRESET** — restores `READY` state; if a watch was registered before the fault, polling resumes automatically
+- **IRESET** — brings the instrument to `LOCKED`; a watch registered before the fault resumes polling when the instrument is `READY` again (after `IINIT` or `IALIGN`)
 - **Client disconnect** — IUNLOCK cascade stops all watches for all instruments owned by the session
 
 ### Bench Introspection
@@ -846,7 +848,7 @@ Command-line arguments:
 - **Graceful shutdown:** On SIGINT/SIGTERM, `safe_state()` + `disconnect()` on all instruments before exit.
 - **Max clients:** Connections beyond limit are rejected with `-ERR max clients reached`.
 - **RESP buffer limit:** 1 MB per client. Oversized messages close the connection.
-- **Unlock safety:** If `safe_state()` fails during IUNLOCK, the instrument transitions to `FAULT`, not `IDLE`. Requires `IRESET`.
+- **Unlock safety:** If `safe_state()` fails, the instrument transitions to `FAULT`, not `IDLE`, and requires `IRESET`. On `IUNLOCK` the lock is kept so the owner can retry; on a disconnect it is released. A driver of a source instrument reports the failure by raising `DriverError` from `safe_state()`: the Agilent 33500 driver does so when an output cannot be switched off or the instrument does not confirm within 2 s (cable unplugged, instrument off or hung). Analysis instruments are released anyway.
 
 ---
 
@@ -892,7 +894,14 @@ class MyInstrumentDriver(BaseDriver):
 
     def safe_state(self) -> None:
         """Put instrument in safe/idle state. Called on IUNLOCK, disconnect,
-        and before IREMOVE. Must not raise."""
+        IREMOVE, shutdown and when a watch guard trips.
+        Source instrument (set SAFE_STATE_CRITICAL = True): switch the outputs
+        off with dedicated commands, have the instrument confirm, and raise
+        DriverError if anything failed. The exception is the only way the
+        server knows the instrument was not made safe. With ScpiDriver:
+            self._make_safe(["OUTP OFF"])
+        Analysis instrument: best effort, do not raise. ScpiDriver's default
+        sends *RST and does not wait."""
 
     def wait_complete(self) -> None:
         """Block until all pending operations complete (*OPC?). Called on IWAIT.
@@ -921,19 +930,30 @@ For SCPI instruments, `ScpiDriver` provides a base class with built-in `*RST`, `
 1. **IADD** (thin init): Import module → instantiate → open transport → `connect(config)` → state `IDLE`
 2. **IINIT** (full init): `configure(path)` if provided → `init(selftest)` → `discover()` → state `READY`
 3. **IALIGN** (accept state): `discover()` only → state `READY` (no reset/re-init)
-4. **IUNLOCK** / disconnect: `safe_state()` → state `IDLE`
+4. **IUNLOCK** / disconnect: `safe_state()` → state `IDLE` (or `FAULT` if it raises)
 5. **IREMOVE**: `safe_state()` → `disconnect()` → removed
 
 ### Timeout and Watchdog
 
 Every driver method call is wrapped in `asyncio.to_thread()` + `asyncio.wait_for()` with configurable timeout (default: 5s). If timeout fires: instrument is marked `UNRESPONSIVE`, all subsequent commands return `-FAULT` until `IRESET`.
 
+**Transport timeouts.** Every transport (VISA, TCP socket, serial) also has its own timeout on every wait for a response, 5 s by default (`timeout=` on `IADD`: milliseconds for VISA, seconds for socket and serial). When the instrument does not answer, the transport raises `TransportTimeout` and the instrument becomes `UNRESPONSIVE`, exactly as with the watchdog. A connection lost or closed by the instrument makes it `FAULT`; `IRESET` reconnects.
+
+**Safe state.** Instruments are of two kinds, and a driver says which with `SAFE_STATE_CRITICAL` (shown by `IINFO` as `safe_state:critical` or `safe_state:best_effort`):
+
+| Kind | Examples | `safe_state()` | If it cannot be done |
+|---|---|---|---|
+| Critical | power supplies, generators: anything that drives the bench | dedicated commands that switch the outputs off (not `*RST`), then `*OPC?` so the instrument confirms, all within 2 s | `FAULT`; on `IUNLOCK` the lock is kept |
+| Best effort (default) | oscilloscopes, analyzers | `*RST` is sent, with no confirmation and no waiting for it to complete | nothing: it is not a risk for the bench |
+
+The 2 s timeout is set on the transport of the instrument being made safe only and the previous one is restored afterwards; a driver can change it with `SAFE_STATE_TIMEOUT`. `generic_scpi` is best effort: a source instrument needs a driver with its own `safe_state()` to be made safe reliably.
+
 ---
 
 ## Running Tests
 
 ```bash
-python -m pytest tests/ -v          # 690 tests
+python -m pytest tests/ -v          # 769 tests
 python -m pytest tests/ --tb=short  # compact output
 python -m pytest tests/ -k "monitor"  # filter by name
 ```

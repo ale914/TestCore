@@ -6,6 +6,6 @@
 
 __version__ = "0.9.4"
 
-from .base_driver import BaseDriver, ScpiDriver, DriverError
+from .base_driver import BaseDriver, ScpiDriver, DriverError, TransportTimeout
 
-__all__ = ["BaseDriver", "ScpiDriver", "DriverError"]
+__all__ = ["BaseDriver", "ScpiDriver", "DriverError", "TransportTimeout"]

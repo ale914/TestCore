@@ -14,16 +14,39 @@ Address routing:
     TCPIP::192.168.1.50::5025           → SocketTransport (raw SCPI)
     COM3                                → SerialTransport
     (none)                              → None (dryrun, no transport)
+
+Timeouts: every transport has a timeout on every wait for a response, and
+raises TransportTimeout when the instrument does not answer. get_timeout() /
+set_timeout() work in seconds on all transports; temporary_timeout() changes
+it for one block and restores it (used while an instrument is made safe).
 """
 
 from __future__ import annotations
 import socket
 from abc import ABC, abstractmethod
-from .base_driver import DriverError
+from contextlib import contextmanager
+from .base_driver import DriverError, TransportTimeout
 
 
 class Transport(ABC):
     """Base interface for all instrument transports."""
+
+    def get_timeout(self) -> float | None:
+        """Timeout in seconds, or None if this transport does not support one."""
+        return None
+
+    def set_timeout(self, seconds: float | None) -> None:
+        """Set the timeout in seconds. Default: not supported, ignored."""
+
+    @contextmanager
+    def temporary_timeout(self, seconds: float):
+        """Use `seconds` as timeout inside the block, then restore the previous one."""
+        previous = self.get_timeout()
+        self.set_timeout(seconds)
+        try:
+            yield
+        finally:
+            self.set_timeout(previous)
 
     @abstractmethod
     def send(self, command: str) -> None:
@@ -55,11 +78,41 @@ class VisaTransport(Transport):
         except Exception as e:
             raise DriverError(f"VISA open failed for '{address}': {e}")
 
+    def get_timeout(self) -> float | None:
+        ms = self._inst.timeout
+        return None if ms is None else ms / 1000
+
+    def set_timeout(self, seconds: float | None) -> None:
+        self._inst.timeout = None if seconds is None else int(seconds * 1000)
+
+    @staticmethod
+    def _is_timeout(exc: Exception) -> bool:
+        """True for a VISA timeout (VI_ERROR_TMO); other VISA errors are not timeouts."""
+        try:
+            from pyvisa.constants import StatusCode
+            if getattr(exc, "error_code", None) == StatusCode.error_timeout:
+                return True
+        except Exception:
+            pass
+        return "VI_ERROR_TMO" in str(exc)
+
     def send(self, command: str) -> None:
-        self._inst.write(command)
+        try:
+            self._inst.write(command)
+        except Exception as e:
+            if self._is_timeout(e):
+                raise TransportTimeout(
+                    f"'{command}' not sent within {self.get_timeout():g}s") from e
+            raise
 
     def query(self, command: str) -> str:
-        return self._inst.query(command)
+        try:
+            return self._inst.query(command)
+        except Exception as e:
+            if self._is_timeout(e):
+                raise TransportTimeout(
+                    f"no response to '{command}' within {self.get_timeout():g}s") from e
+            raise
 
     def close(self) -> None:
         try:
@@ -80,34 +133,57 @@ class SocketTransport(Transport):
         except Exception as e:
             raise DriverError(f"TCP connect failed for {host}:{port}: {e}")
 
+    def get_timeout(self) -> float | None:
+        return self._sock.gettimeout()
+
+    def set_timeout(self, seconds: float | None) -> None:
+        self._sock.settimeout(seconds)
+
     def send(self, command: str) -> None:
-        self._sock.sendall((command + "\n").encode())
+        try:
+            self._sock.sendall((command + "\n").encode())
+        except socket.timeout as e:
+            raise TransportTimeout(
+                f"'{command}' not sent within {self.get_timeout():g}s") from e
 
     def query(self, command: str) -> str:
-        # Flush any stale data in the receive buffer before sending
+        # Flush any stale data in the receive buffer before sending.
+        # The timeout is saved and restored: setblocking(True) would be
+        # settimeout(None), and every later recv would wait forever.
+        timeout = self._sock.gettimeout()
         self._sock.setblocking(False)
         try:
-            while True:
-                self._sock.recv(4096)
-        except BlockingIOError:
-            pass  # buffer is clean
+            while self._sock.recv(4096):
+                pass  # b"" = connection closed by the instrument: stop
+        except (BlockingIOError, OSError):
+            pass  # buffer is clean (or the connection is gone: send will tell)
         finally:
-            self._sock.setblocking(True)
+            self._sock.settimeout(timeout)
 
         self.send(command)
 
         # Read until newline terminator (standard SCPI response termination)
         data = b""
-        while True:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-            # Take only the first complete line (up to \n)
-            if b"\n" in data:
-                # Return first line, discard any trailing data
-                line, _, _ = data.partition(b"\n")
-                return line.decode().strip()
+        try:
+            while True:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                # Take only the first complete line (up to \n)
+                if b"\n" in data:
+                    # Return first line, discard any trailing data
+                    line, _, _ = data.partition(b"\n")
+                    return line.decode().strip()
+        except socket.timeout as e:
+            raise TransportTimeout(
+                f"no response to '{command}' within {timeout:g}s") from e
+        if not data:
+            # Not a DriverError: a lost connection must put the instrument in
+            # FAULT (the registry does that for unexpected exceptions), so that
+            # IRESET reconnects it
+            raise ConnectionError(
+                f"connection closed by the instrument, no response to '{command}'")
         return data.decode().strip()
 
     def close(self) -> None:
@@ -130,18 +206,41 @@ class SerialTransport(Transport):
                 "pyserial not installed — run: pip install pyserial")
 
         try:
+            # write_timeout too: without it a write blocked by flow control
+            # would wait forever
             self._ser = serial.Serial(
                 port=port, baudrate=baudrate, timeout=timeout,
+                write_timeout=timeout,
                 bytesize=bytesize, parity=parity, stopbits=stopbits)
         except Exception as e:
             raise DriverError(f"serial open failed for {port}: {e}")
 
+    def get_timeout(self) -> float | None:
+        return self._ser.timeout
+
+    def set_timeout(self, seconds: float | None) -> None:
+        self._ser.timeout = seconds
+        self._ser.write_timeout = seconds
+
     def send(self, command: str) -> None:
-        self._ser.write((command + "\n").encode())
+        try:
+            self._ser.write((command + "\n").encode())
+        except Exception as e:
+            if type(e).__name__ == "SerialTimeoutException":
+                raise TransportTimeout(
+                    f"'{command}' not sent within {self.get_timeout():g}s") from e
+            raise
 
     def query(self, command: str) -> str:
         self.send(command)
-        return self._ser.readline().decode().strip()
+        # readline() returns what arrived when the timeout expires, without
+        # raising: nothing at all means the instrument did not answer.
+        # (A line without newline, e.g. CR-terminated, is still returned.)
+        line = self._ser.readline()
+        if not line:
+            raise TransportTimeout(
+                f"no response to '{command}' within {self.get_timeout():g}s")
+        return line.decode().strip()
 
     def close(self) -> None:
         try:

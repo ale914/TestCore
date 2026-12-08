@@ -146,14 +146,18 @@ class Agilent33500Driver(ScpiDriver):
         self.arb_load(channel, name, values)
         return f"{len(values)} points loaded"
 
+    # A generator drives the bench: its safe state matters
+    SAFE_STATE_CRITICAL = True
+
     def safe_state(self) -> None:
-        """Turn off all outputs (safe shutdown)."""
-        try:
-            self._send("OUTP1 OFF")
-            if self._channels == 2:
-                self._send("OUTP2 OFF")
-        except Exception:
-            pass
+        """Turn off all outputs (safe shutdown); the configuration is kept.
+
+        Every channel is attempted, then the instrument must confirm (*OPC?).
+        Raises DriverError listing the outputs that could not be switched off,
+        or the missing confirmation.
+        """
+        self._make_safe(
+            [f"OUTP{ch} OFF" for ch in range(1, self._channels + 1)])
 
     # -- Convenience: APPLy shortcut --
 

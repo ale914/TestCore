@@ -10,11 +10,24 @@ that all SCPI-compliant instruments share.
 """
 
 from __future__ import annotations
+import logging
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+
+logger = logging.getLogger(__name__)
 
 
 class DriverError(Exception):
     """Driver-raised error. Server returns -DRIVER <message>."""
+    pass
+
+
+class TransportTimeout(DriverError):
+    """The instrument did not answer within the transport timeout.
+
+    Raised by the transports. The registry treats it like its own watchdog
+    timeout: the instrument becomes UNRESPONSIVE.
+    """
     pass
 
 
@@ -24,6 +37,13 @@ class BaseDriver(ABC):
     A driver is a stateless Python module that can be reused across
     multiple instrument instances of the same type/family.
     """
+
+    # True for instruments that can put energy on the bench (power supplies,
+    # generators): their safe state matters, and a failure to reach it must be
+    # reported (see safe_state). False for analysis instruments (oscilloscopes,
+    # analyzers): there is nothing dangerous to switch off.
+    # Shown by IINFO as safe_state:critical / safe_state:best_effort.
+    SAFE_STATE_CRITICAL = False
 
     @abstractmethod
     def connect(self, config: dict) -> None:
@@ -140,8 +160,32 @@ class BaseDriver(ABC):
     def safe_state(self) -> None:
         """Put instrument in safe/idle state.
 
-        Called on UNLOCK, disconnect, before INSTRUMENT.REMOVE.
-        Must not raise.
+        Called on IUNLOCK, client disconnect, IREMOVE, server shutdown and
+        when a watch guard trips.
+
+        There are two kinds of instruments.
+
+        Sources (SAFE_STATE_CRITICAL = True): power supplies, generators,
+        anything that drives the bench. Contract:
+          - Use dedicated commands that switch the outputs off, not a reset:
+            a reset can take many seconds and does more than is needed.
+          - Attempt EVERY step, even if an earlier one fails (a failure on
+            output 1 must not leave output 2 on).
+          - Have the instrument confirm before returning: sending to an
+            instrument that no longer answers raises no error by itself.
+          - Then raise DriverError describing what could not be done.
+            Do not swallow the failure: the exception is the only way the
+            server can know the instrument was NOT made safe. It then reports
+            FAULT instead of IDLE, and on IUNLOCK keeps the lock so the owner
+            can retry. Every caller catches the exception, so raising never
+            stops the cleanup of the other instruments.
+          - Be quick: use a short timeout.
+          ScpiDriver._make_safe(commands) does all of this.
+
+        Analysis instruments (SAFE_STATE_CRITICAL = False): oscilloscopes,
+        analyzers. Best effort, e.g. a reset: do not wait for it to complete
+        and do not raise, because failing to reset them is not a risk for the
+        bench. This is the default of ScpiDriver.
         """
 
     @abstractmethod
@@ -160,9 +204,67 @@ class ScpiDriver(BaseDriver):
     in connect(). Drivers just call self._send() / self._query().
     """
 
+    # Timeout (seconds) in force on the transport of THIS instrument while it is
+    # being made safe, instead of the normal transport timeout. Short, because
+    # safe_state() runs when something is already going wrong and the server
+    # waits for it. A driver whose instrument needs longer can raise it.
+    SAFE_STATE_TIMEOUT = 2.0
+
     def __init__(self):
         self._connected = False
         self._transport = None
+
+    @contextmanager
+    def _temporary_timeout(self, seconds: float):
+        """Use a different transport timeout inside the block, then restore it.
+
+        Only this instrument's transport is touched. A transport without
+        timeout support is left alone.
+        """
+        t = self._transport
+        getter = getattr(t, "get_timeout", None)
+        setter = getattr(t, "set_timeout", None)
+        if getter is None or setter is None:
+            yield
+            return
+        previous = getter()
+        setter(seconds)
+        try:
+            yield
+        finally:
+            try:
+                setter(previous)
+            except Exception:
+                pass
+
+    def _make_safe(self, commands: list[str]) -> None:
+        """Critical safe state: send the commands and have the instrument confirm.
+
+        For source instruments. Use commands that complete at once (outputs
+        off), not *RST: the confirmation must arrive within SAFE_STATE_TIMEOUT.
+
+        Every command is attempted, even if an earlier one fails. If all were
+        sent, *OPC? is queried: an answer means the instrument received and
+        completed them. Without it a silent instrument would look safe,
+        because sending to it raises no error.
+        Runs with SAFE_STATE_TIMEOUT. Raises DriverError listing what failed.
+        """
+        errors = []
+        with self._temporary_timeout(self.SAFE_STATE_TIMEOUT):
+            for command in commands:
+                try:
+                    self._send(command)
+                except Exception as e:
+                    errors.append(f"{command}: {e}")
+            if not errors:
+                try:
+                    if not self._query("*OPC?").strip():
+                        errors.append(
+                            "no confirmation from the instrument (*OPC? returned nothing)")
+                except Exception as e:
+                    errors.append(f"no confirmation from the instrument (*OPC?): {e}")
+        if errors:
+            raise DriverError("; ".join(errors))
 
     def connect(self, config: dict) -> None:
         """Connect using transport provided by TestCore.
@@ -255,11 +357,22 @@ class ScpiDriver(BaseDriver):
         return "OK"
 
     def safe_state(self) -> None:
-        """Reset instrument to safe defaults."""
+        """Best-effort reset (*RST), for instruments whose safe state is not critical.
+
+        The command is sent and nothing else: no confirmation and no waiting,
+        because a reset can take many seconds, and no exception if it cannot
+        be sent, because an analysis instrument left as it is does not
+        endanger the bench.
+
+        A source instrument must NOT rely on this default: its driver sets
+        SAFE_STATE_CRITICAL = True and overrides safe_state() with
+        self._make_safe([...]) and commands that switch its outputs off.
+        """
         try:
-            self.rst()
-        except Exception:
-            pass
+            with self._temporary_timeout(self.SAFE_STATE_TIMEOUT):
+                self.rst()
+        except Exception as e:
+            logger.warning(f"safe_state (best effort): *RST not sent: {e}")
 
     def info(self) -> dict:
         """Parse *IDN? response into vendor/model/serial/version."""

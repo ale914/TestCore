@@ -19,7 +19,7 @@ import logging
 import time
 from enum import Enum
 from dataclasses import dataclass, field
-from .base_driver import BaseDriver, DriverError
+from .base_driver import BaseDriver, DriverError, TransportTimeout
 
 logger = logging.getLogger(__name__)
 
@@ -182,19 +182,34 @@ class InstrumentRegistry:
         del self._instruments[name]
 
     def lock(self, name: str, session_id: int) -> None:
-        """Lock instrument (LOCK). IDLE → LOCKED."""
+        """Lock instrument (LOCK). IDLE → LOCKED.
+
+        An instrument without owner can always be locked. If it is not IDLE
+        (FAULT / UNRESPONSIVE left by a failed safe_state on disconnect, or by
+        a health failure while idle) the lock does not change its state: the
+        new owner recovers it with IRESET.
+        """
         inst = self._get(name)
-        if inst.state != InstrumentState.IDLE:
-            if inst.lock_owner is not None and inst.lock_owner != session_id:
+        if inst.lock_owner is not None:
+            if inst.lock_owner != session_id:
                 raise LockedError(f"{name} owned by session {inst.lock_owner}")
-            if inst.lock_owner == session_id:
-                return  # already locked by this session
-            raise DriverError(f"instrument '{name}' is not IDLE")
-        inst.state = InstrumentState.LOCKED
+            return  # already locked by this session
+        if inst.state == InstrumentState.IDLE:
+            inst.state = InstrumentState.LOCKED
         inst.lock_owner = session_id
 
-    def unlock(self, name: str, session_id: int) -> None:
-        """Unlock instrument (UNLOCK). Any owned state → IDLE."""
+    def unlock(self, name: str, session_id: int,
+               keep_owner_on_failure: bool = True) -> None:
+        """Unlock instrument (UNLOCK). Any owned state → IDLE.
+
+        If safe_state() fails the instrument is not safe: state → FAULT and
+        FaultError is raised.
+          - keep_owner_on_failure=True (IUNLOCK): the lock is NOT released, so
+            the owner can IRESET and try again.
+          - keep_owner_on_failure=False (disconnect: the owner is gone): the
+            lock is released; any session can ILOCK the faulted instrument and
+            recover it with IRESET.
+        """
         inst = self._get(name)
         if inst.lock_owner is None:
             raise IdleError(f"{name} not locked")
@@ -206,10 +221,13 @@ class InstrumentRegistry:
             logger.error(
                 f"safe_state FAILED during unlock of {name}: {e} → FAULT")
             inst.state = InstrumentState.FAULT
-            # Lock is released but instrument is not safe — needs IRESET
+            if keep_owner_on_failure:
+                raise FaultError(
+                    f"{name} safe_state failed: {e}; lock kept, requires IRESET")
             inst.lock_owner = None
             inst.resources = []
-            return
+            raise FaultError(
+                f"{name} safe_state failed: {e}; lock released, requires IRESET")
         inst.state = InstrumentState.IDLE
         inst.lock_owner = None
         inst.resources = []
@@ -250,6 +268,19 @@ class InstrumentRegistry:
                                              reason="driver_timeout"))
                 raise DriverError(
                     f"driver timeout ({t}s) → UNRESPONSIVE")
+            except TransportTimeout as e:
+                # The transport gave up waiting before the watchdog did: same
+                # meaning, same outcome
+                inst.state = InstrumentState.UNRESPONSIVE
+                inst.total_errors += 1
+                logger.error(
+                    f"Transport timeout on {inst.name}: {e} → UNRESPONSIVE")
+                from .events import publish_instrument_event
+                asyncio.create_task(
+                    publish_instrument_event("UNRESPONSIVE", inst.name,
+                                             reason="transport_timeout"))
+                raise DriverError(
+                    f"driver timeout ({e}) → UNRESPONSIVE")
             finally:
                 inst._busy = False
 

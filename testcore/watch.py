@@ -169,9 +169,12 @@ class WatchManager:
             f"Guard trip: {inst.name}:{resource} = {value} "
             f"(min={min_val}, max={max_val}) → safe_state + FAULT")
 
+        safe = "ok"
         try:
             inst.driver.safe_state()
         except Exception as e:
+            # The guard tripped and the instrument could NOT be shut down
+            safe = f"failed: {e}"
             logger.error(f"Guard: safe_state failed on {inst.name}: {e}")
 
         inst.state = InstrumentState.FAULT
@@ -187,6 +190,7 @@ class WatchManager:
             value=str(value),
             min=str(min_val) if min_val is not None else None,
             max=str(max_val) if max_val is not None else None,
+            safe_state=safe,
         )
 
 

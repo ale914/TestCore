@@ -163,8 +163,20 @@ class ClientHandler:
                 if inst.lock_owner == self.client_id:
                     try:
                         from .watch import get_watch_manager
+                        from .instruments import FaultError
                         get_watch_manager().stop_instrument(name)
-                        registry.unlock(name, self.client_id)
+                        try:
+                            # The owner is gone: release the lock even if
+                            # safe_state fails (instrument → FAULT, recoverable
+                            # by any session with ILOCK + IRESET)
+                            registry.unlock(name, self.client_id,
+                                            keep_owner_on_failure=False)
+                        except FaultError as e:
+                            logger.error(
+                                f"Client {self.client_id} disconnect: {e}")
+                            from .events import publish_instrument_event
+                            await publish_instrument_event(
+                                "FAULT", name, reason="safe_state_failed")
                         # Invalidate MEAS for this instrument
                         invalidated = store.invalidate_meas(name)
                         from .events import publish_meas_event

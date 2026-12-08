@@ -401,12 +401,22 @@ async def handle_instrument_remove(args: list[str], context: dict = None) -> byt
         return RESPSerializer.error(
             "wrong number of arguments for 'IREMOVE' command")
 
+    registry = get_registry()
+    session_id = _session_id(context)
+    try:
+        inst = registry.get(args[0])
+    except DriverError as e:
+        return RESPSerializer.error(f"DRIVER {e}")
+    # An instrument in use by another session cannot be removed under it
+    if inst.lock_owner is not None and inst.lock_owner != session_id:
+        return _state_error(
+            LockedError(f"{args[0]} owned by session {inst.lock_owner}"))
+
     from .health import get_health_monitor
     from .watch import get_watch_manager
     get_watch_manager().stop_instrument(args[0])
     get_health_monitor().stop(args[0])
 
-    registry = get_registry()
     try:
         registry.remove(args[0])
         await publish_instrument_event("REMOVE", args[0])
@@ -432,10 +442,12 @@ async def handle_instrument_init(args: list[str], context: dict = None) -> bytes
 
     registry = get_registry()
     try:
+        inst = registry.get(name)
+        _require_lock(inst, name, _session_id(context))
         await registry.init_instrument(name, config_path, selftest=selftest)
         await publish_instrument_event("INIT", name)
         return RESPSerializer.simple_string("OK")
-    except (IdleError, NotInitError, FaultError, DriverError) as e:
+    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
         return _state_error(e)
 
 
@@ -465,6 +477,9 @@ async def handle_instrument_info(args: list[str], context: dict = None) -> bytes
         ]
         for k, v in driver_info.items():
             lines.append(f"{k}:{v}")
+        critical = getattr(inst.driver, "SAFE_STATE_CRITICAL", False)
+        lines.append(
+            f"safe_state:{'critical' if critical else 'best_effort'}")
 
         if inst.health_interval is not None:
             import time as _time
@@ -608,6 +623,13 @@ async def handle_unwatch(args: list[str], context: dict = None) -> bytes:
 
     name = args[0]
 
+    # A guard is stopped only by the session that owns the instrument
+    try:
+        inst = registry.get(name)
+        _require_lock(inst, name, session_id)
+    except (IdleError, LockedError, DriverError) as e:
+        return _state_error(e)
+
     # IUNWATCH name ALL
     if len(args) >= 2 and args[1].upper() == "ALL":
         wm.stop_instrument(name)
@@ -672,10 +694,12 @@ async def handle_instrument_reset(args: list[str], context: dict = None) -> byte
 
     registry = get_registry()
     try:
+        inst = registry.get(args[0])
+        _require_lock(inst, args[0], _session_id(context))
         await registry.reset(args[0])
         await publish_instrument_event("RESET", args[0])
         return RESPSerializer.simple_string("OK")
-    except (FaultError, DriverError) as e:
+    except (IdleError, LockedError, FaultError, DriverError) as e:
         return _state_error(e)
 
 
@@ -686,11 +710,14 @@ async def handle_align(args: list[str], context: dict = None) -> bytes:
             "wrong number of arguments for 'IALIGN' command")
 
     registry = get_registry()
+    session_id = _session_id(context)
     try:
+        for name in args:               # check every instrument before touching any
+            _require_lock(registry.get(name), name, session_id)
         for name in args:
             await registry.align(name)
         return RESPSerializer.simple_string("OK")
-    except (IdleError, FaultError, DriverError) as e:
+    except (IdleError, LockedError, FaultError, DriverError) as e:
         return _state_error(e)
 
 
@@ -747,22 +774,19 @@ async def handle_lock(args: list[str], context: dict = None) -> bytes:
             inst = registry.get(name)
         except DriverError as e:
             return _state_error(e)
-        # Check if lockable (IDLE or already owned by this session)
-        if inst.state != InstrumentState.IDLE:
-            if inst.lock_owner == session_id:
-                instruments.append(inst)
-                continue
-            if inst.lock_owner is not None:
-                return f"-LOCKED {name} owned by session {inst.lock_owner}\r\n".encode()
-            return RESPSerializer.error(
-                f"instrument '{name}' is not IDLE")
+        # Lockable: no owner, or already owned by this session
+        if inst.lock_owner is not None and inst.lock_owner != session_id:
+            return f"-LOCKED {name} owned by session {inst.lock_owner}\r\n".encode()
         instruments.append(inst)
 
     # All validated — acquire locks atomically
     for inst in instruments:
         if inst.lock_owner == session_id:
             continue  # already locked by this session
-        inst.state = InstrumentState.LOCKED
+        # A faulted instrument without owner keeps its state: the new owner
+        # recovers it with IRESET
+        if inst.state == InstrumentState.IDLE:
+            inst.state = InstrumentState.LOCKED
         inst.lock_owner = session_id
 
     # Publish lock events
@@ -773,10 +797,20 @@ async def handle_lock(args: list[str], context: dict = None) -> bytes:
 
 
 async def _unlock_with_meas(name: str, session_id: int, registry, store):
-    """Unlock instrument, stop watches, invalidate MEAS, publish events."""
+    """Unlock instrument, stop watches, invalidate MEAS, publish events.
+
+    If safe_state() fails, registry.unlock() raises FaultError and keeps the
+    lock: watches and MEAS are left as they are (the instrument is FAULT, so
+    the guards are paused) and the owner can IRESET and unlock again.
+    """
     from .watch import get_watch_manager
+    try:
+        registry.unlock(name, session_id)
+    except FaultError:
+        await publish_instrument_event("FAULT", name,
+                                       reason="safe_state_failed")
+        raise
     get_watch_manager().stop_instrument(name)
-    registry.unlock(name, session_id)
     # Invalidate MEAS for this instrument and publish events
     invalidated = store.invalidate_meas(name)
     for inst_name, resource, meas in invalidated:
@@ -796,13 +830,20 @@ async def handle_unlock(args: list[str], context: dict = None) -> bytes:
 
     # UNLOCK ALL
     if args and args[0].upper() == "ALL":
+        failed = []
         for name in registry.list_instruments():
             inst = registry.get(name)
             if inst.lock_owner == session_id:
                 try:
                     await _unlock_with_meas(name, session_id, registry, store)
+                except FaultError as e:
+                    logger.error(f"IUNLOCK ALL: {e}")
+                    failed.append(name)
                 except Exception as e:
                     logger.error(f"IUNLOCK ALL: failed to unlock {name}: {e}")
+        if failed:
+            return _state_error(FaultError(
+                f"{' '.join(failed)} safe_state failed; lock kept, requires IRESET"))
         return RESPSerializer.simple_string("OK")
 
     # UNLOCK instrument [instrument ...]
@@ -810,16 +851,32 @@ async def handle_unlock(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IUNLOCK' command")
 
+    names = list(dict.fromkeys(args))          # each instrument once, order kept
+
+    # Check every instrument before touching any: a wrong name must not leave
+    # the list half released
     try:
-        for name in args:
+        for name in names:
+            _require_lock(registry.get(name), name, session_id)
+    except (IdleError, LockedError, DriverError) as e:
+        return _state_error(e)
+
+    # Every instrument gets its safe_state(): a failure on one must not leave
+    # the others powered and locked
+    failed: list[tuple[str, FaultError]] = []
+    for name in names:
+        try:
             await _unlock_with_meas(name, session_id, registry, store)
-        return RESPSerializer.simple_string("OK")
-    except IdleError as e:
-        return _state_error(e)
-    except LockedError as e:
-        return _state_error(e)
-    except DriverError as e:
-        return _state_error(e)
+        except FaultError as e:
+            logger.error(f"IUNLOCK: {e}")
+            failed.append((name, e))
+    if len(failed) == 1:
+        return _state_error(failed[0][1])
+    if failed:
+        return _state_error(FaultError(
+            f"{' '.join(n for n, _ in failed)} safe_state failed; "
+            f"lock kept, requires IRESET"))
+    return RESPSerializer.simple_string("OK")
 
 
 async def handle_locks(args: list[str], context: dict = None) -> bytes:

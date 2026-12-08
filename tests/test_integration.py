@@ -554,6 +554,53 @@ class TestInstrumentLifecycle:
                 pass
 
     @pytest.mark.asyncio
+    async def test_disconnect_with_failed_safe_state_is_recoverable(self, server):
+        """The owner disconnects and safe_state() fails: the instrument is FAULT
+        without owner, and another client can take it back (ILOCK + IRESET + IINIT)."""
+        a = await Client.connect(server.test_port)
+        b = await Client.connect(server.test_port)
+        try:
+            await a.send(["IADD", "dmm", "dryrun"])
+            assert await a.read() == "OK"
+            await a.send(["ILOCK", "dmm"])
+            assert await a.read() == "OK"
+            await a.send(["IINIT", "dmm"])
+            assert await a.read() == "OK"
+
+            inst = get_registry().get("dmm")
+            original = inst.driver.safe_state
+
+            def boom():
+                raise RuntimeError("output stage stuck")
+            inst.driver.safe_state = boom
+
+            await a.close()
+            await asyncio.sleep(0.2)  # give server time to clean up
+
+            await b.send(["BENCH"])
+            assert await b.read() == ["dmm FAULT owner=- watches=0 health=off"]
+
+            # IRESET needs the lock: a faulted instrument nobody owns is lockable
+            await b.send(["IRESET", "dmm"])
+            assert "IDLE" in str(await b.read())
+            inst.driver.safe_state = original
+            await b.send(["ILOCK", "dmm"])
+            assert await b.read() == "OK"
+            await b.send(["IRESET", "dmm"])
+            assert await b.read() == "OK"
+            await b.send(["IINIT", "dmm"])
+            assert await b.read() == "OK"
+            await b.send(["IREAD", "dmm", "CH1"])
+            assert await b.read() == "0.0"
+            await b.send(["IUNLOCK", "dmm"])
+            assert await b.read() == "OK"
+        finally:
+            try:
+                await b.close()
+            except Exception:
+                pass
+
+    @pytest.mark.asyncio
     async def test_iinfo(self, server):
         c = await Client.connect(server.test_port)
         try:
