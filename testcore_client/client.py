@@ -13,6 +13,20 @@ from .connection import Connection
 from .exceptions import TestCoreError, raise_for_error
 
 
+def _iwatch_args(instrument: str, resource: str, interval_ms: int,
+                 min: float | None, max: float | None,
+                 do: list[str] | None) -> list[str]:
+    args = ["IWATCH", instrument, resource, str(interval_ms)]
+    if min is not None:
+        args.append(f"MIN={min}")
+    if max is not None:
+        args.append(f"MAX={max}")
+    if do:
+        args.append("DO")
+        args.extend([do] if isinstance(do, str) else do)
+    return args
+
+
 class TestCore:
     """Synchronous client for TestCore Server.
 
@@ -333,25 +347,53 @@ class TestCore:
         return self._cmd("IPING", name)
 
     def iwatch(self, target: str, interval_ms: int,
-               min: float | None = None, max: float | None = None) -> bool:
-        """IWATCH instrument resource interval_ms [MIN=val] [MAX=val].
+               min: float | None = None, max: float | None = None,
+               do: list[str] | str | None = None) -> bool:
+        """IWATCH instrument resource interval_ms [MIN=val] [MAX=val] [DO action ...].
 
-        Register a safety guard that periodically reads the resource.
-        If value violates min/max thresholds, calls safe_state() + FAULT.
+        Register a periodic read done by the server. With min/max it is a
+        guard, and `do` is mandatory: a threshold always says what it does.
+
+        do=[actions]: when the value goes out of range, or cannot be read, the
+        server runs the actions in order and refuses the instrument commands
+        of this session (TrippedError) until bclear(). An action is a command
+        line: "ISAFE name", "BSAFE", "IWRITE name resource value",
+        "IRAW name command". If one fails, every source is switched off.
+
+        do="NONE": signal only. The server sends the event GUARD_SIGNAL;
+        nothing is switched off and the session is not blocked.
+
         Requires lock + READY. Returns True.
 
         Example:
-            tc.iwatch("psu CH1:VOLTAGE", 1000, min=3.2, max=3.4)
-            tc.iwatch("sensor1 TEMP", 500, max=85)
+            tc.iwatch("psu IOUT", 500)                       # periodic read only
+            tc.iwatch("pm POWER", 500, max=40, do=["ISAFE sg"])
+            tc.iwatch("psu IDRAIN", 200, max=2.0, do=["BSAFE"])
+            tc.iwatch("pa TEMP", 1000, max=70, do="NONE")    # tell, nothing else
         """
         instrument, resource = target.split(" ", 1)
-        args = ["IWATCH", instrument, resource, str(interval_ms)]
-        if min is not None:
-            args.append(f"MIN={min}")
-        if max is not None:
-            args.append(f"MAX={max}")
-        r = self._cmd(*args)
+        r = self._cmd(*_iwatch_args(instrument, resource, interval_ms,
+                                    min, max, do))
         return r == "OK"
+
+    def isafe(self, name: str) -> bool:
+        """ISAFE name. Safe state of one instrument; lock and state are kept.
+
+        Raises FaultError if the instrument could not be made safe.
+        """
+        return self._cmd("ISAFE", name) == "OK"
+
+    def bsafe(self) -> bool:
+        """BSAFE. Switch off every source held by this session, keep the locks.
+
+        Analysis instruments are not touched. Raises FaultError listing the
+        sources that could not be made safe.
+        """
+        return self._cmd("BSAFE") == "OK"
+
+    def bclear(self) -> bool:
+        """BCLEAR. Confirm a guard trip: commands reopen, guards are armed again."""
+        return self._cmd("BCLEAR") == "OK"
 
     def iunwatch(self, *args: str) -> bool:
         """IUNWATCH name resource | name ALL | ALL. Returns True.
@@ -889,14 +931,20 @@ class Pipeline:
         return self._queue(self._parse_ok, "IWAIT", name)
 
     def iwatch(self, target: str, interval_ms: int,
-               min: float | None = None, max: float | None = None) -> Pipeline:
+               min: float | None = None, max: float | None = None,
+               do: list[str] | str | None = None) -> Pipeline:
         instrument, resource = target.split(" ", 1)
-        args = ["IWATCH", instrument, resource, str(interval_ms)]
-        if min is not None:
-            args.append(f"MIN={min}")
-        if max is not None:
-            args.append(f"MAX={max}")
-        return self._queue(self._parse_ok, *args)
+        return self._queue(self._parse_ok, *_iwatch_args(
+            instrument, resource, interval_ms, min, max, do))
+
+    def isafe(self, name: str) -> Pipeline:
+        return self._queue(self._parse_ok, "ISAFE", name)
+
+    def bsafe(self) -> Pipeline:
+        return self._queue(self._parse_ok, "BSAFE")
+
+    def bclear(self) -> Pipeline:
+        return self._queue(self._parse_ok, "BCLEAR")
 
     def iunwatch(self, *args: str) -> Pipeline:
         return self._queue(self._parse_ok, "IUNWATCH", *args)

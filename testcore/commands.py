@@ -29,11 +29,20 @@ CommandHandler = Callable[[list[str], dict], Awaitable[bytes]]
 
 
 class CommandDispatcher:
-    """Command dispatch table with global serial execution (Redis model).
+    """Command dispatch table.
 
-    Commands are executed one at a time via a single asyncio.Lock.
-    Transport-level concurrency (watch, health, IMREAD) is handled by
-    the per-instrument lock in _call_driver(), not the dispatch lock.
+    Commands that act on the bench run one at a time, through a single
+    asyncio.Lock (Redis model): the controller is a sequencer, and nothing is
+    gained by making its commands parallel.
+
+    Two things do not wait in that queue:
+      - passive reads (_NO_QUEUE): they never touch an instrument and never
+        wait for anything, so an observer gets its answer during a long
+        instrument command too;
+      - the actions of a watch guard (run_action): the reflex must act while
+        the controller is busy.
+    Transport-level concurrency (watch, health, IMREAD, guard actions) is
+    handled by the per-instrument lock in _call_driver().
     """
 
     def __init__(self):
@@ -50,6 +59,29 @@ class CommandDispatcher:
 
     # Commands allowed in subscriber mode (spec §5.3)
     _SUBSCRIBER_ALLOWED: frozenset = frozenset({"SUBSCRIBE", "UNSUBSCRIBE", "PING"})
+
+    # Passive commands: answered at once, outside the queue of the commands
+    # that act on the bench. A command may be listed here ONLY if its handler
+    # never awaits and never calls a driver (so not IINFO, IRESOURCES, IPING).
+    _NO_QUEUE: frozenset = frozenset({
+        "PING", "TIME", "INFO", "COMMAND LIST", "DRIVER LIST", "JOURNAL", "DUMP",
+        "CLIENT ID", "CLIENT LIST", "CLIENT NAME",
+        "MONITOR", "SUBSCRIBE", "UNSUBSCRIBE",
+        "KGET", "KMGET", "KEXISTS", "KKEYS", "KDBSIZE", "KGETALL",
+        "ILIST", "ILOCKED", "IWATCHES", "BENCH",
+        "MGET", "MGETALL", "MKEYS",
+    })
+
+    # Refused while a guard of the session has tripped and was not confirmed
+    # with BCLEAR: the commands a sequence would go on measuring with.
+    # Recovery stays open: ISAFE, BSAFE, IRESET, IINIT, IUNLOCK, IUNWATCH.
+    _TRIP_BLOCKED: frozenset = frozenset({
+        "IREAD", "IWRITE", "IRAW", "IMREAD", "IWAIT", "ILOAD", "ISAVE",
+    })
+
+    # What a guard may do when it trips: anything the driver can do, plus the
+    # safe states. No waits and no conditions: a list of commands, not a program.
+    ACTION_COMMANDS: frozenset = frozenset({"ISAFE", "BSAFE", "IWRITE", "IRAW"})
 
     async def dispatch(self, command: list[str], context: dict | None = None) -> bytes:
         """Dispatch command to registered handler.
@@ -86,25 +118,65 @@ class CommandDispatcher:
             return RESPSerializer.error(
                 "only SUBSCRIBE, UNSUBSCRIBE, PING allowed in subscriber mode")
 
-        # Global dispatch lock — single command at a time (Redis model)
-        if self._dispatch_lock is None:
-            self._dispatch_lock = asyncio.Lock()
-        async with self._dispatch_lock:
-            try:
-                response = await handler(args, context)
-            except Exception as e:
-                response = RESPSerializer.error(
-                    f"command execution failed: {e}")
-
-        # Record in journal
-        client_handler = context.get("client_handler")
         session_id = context.get("session_id", 0)
         client_name = (getattr(client_handler, "name", "") or ""
                        ) if client_handler is not None else ""
+
+        if cmd_name in self._NO_QUEUE:
+            response = await self._run(handler, args, context)
+        else:
+            if self._dispatch_lock is None:
+                self._dispatch_lock = asyncio.Lock()
+            async with self._dispatch_lock:
+                # Checked inside the queue: a guard may have tripped while
+                # this command was waiting for the one before it
+                trip = None
+                if cmd_name in self._TRIP_BLOCKED:
+                    from .watch import get_watch_manager
+                    trip = get_watch_manager().trip_for(session_id)
+                if trip is not None:
+                    response = (f"-TRIPPED {trip.describe()}; "
+                                f"confirm with BCLEAR\r\n").encode()
+                else:
+                    response = await self._run(handler, args, context)
+
+        await self._record(session_id, client_name, cmd_name, command, response)
+        return response
+
+    async def run_action(self, command: list[str], session_id: int | None,
+                         author: str) -> bytes:
+        """Run one action of a watch guard, on behalf of the session that owns it.
+
+        Outside the queue and the trip latch: the guard acts while the
+        controller is in the middle of a command, and after the latch is set.
+        The per-instrument lock still applies, so an action on an instrument
+        that is executing something waits for that exchange only.
+        """
+        cmd_name = command[0].upper() if command else ""
+        handler = self._handlers.get(cmd_name)
+        if handler is None or cmd_name not in self.ACTION_COMMANDS:
+            response = RESPSerializer.error(
+                f"'{cmd_name}' cannot be a guard action")
+        else:
+            response = await self._run(
+                handler, command[1:], {"session_id": session_id})
+        await self._record(session_id, author, cmd_name, command, response)
+        return response
+
+    @staticmethod
+    async def _run(handler: CommandHandler, args: list[str],
+                   context: dict) -> bytes:
+        try:
+            return await handler(args, context)
+        except Exception as e:
+            return RESPSerializer.error(f"command execution failed: {e}")
+
+    async def _record(self, session_id, client_name: str, cmd_name: str,
+                      command: list[str], response: bytes) -> None:
+        """Journal the command and show it to MONITOR clients."""
         status = "error" if response[:1] == b"-" else "ok"
         get_journal().record(session_id, client_name, command, status)
 
-        # Broadcast to MONITOR clients
         if cmd_name != "MONITOR":
             if self._get_server is None:
                 from .server import get_server
@@ -116,8 +188,6 @@ class CommandDispatcher:
                 cmd_str = " ".join(f'"{c}"' for c in command)
                 msg = f"+{time.time():.6f} [{label}] {cmd_str}\r\n"
                 await server.broadcast_monitors(msg.encode())
-
-        return response
 
 
 # Command Handlers
@@ -549,8 +619,59 @@ async def handle_instrument_wait(args: list[str], context: dict = None) -> bytes
         return _state_error(e)
 
 
+def _check_actions(raw: list[str], session_id: int) -> list[list[str]]:
+    """Parse and check the actions of a guard (the strings after DO).
+
+    DO NONE (signal only) is handled by the caller: NONE is not an action.
+
+    A mistake must come out when the guard is declared, not when it trips.
+    Raises ValueError with the message for the client, or a state error if an
+    action names an instrument the session does not hold.
+    """
+    registry = get_registry()
+    actions = []
+    for text in raw:
+        words = text.split()
+        if not words:
+            raise ValueError("empty action")
+        name = words[0].upper()
+        if name not in CommandDispatcher.ACTION_COMMANDS:
+            raise ValueError(
+                f"'{name}' cannot be a guard action, use: "
+                f"{', '.join(sorted(CommandDispatcher.ACTION_COMMANDS))}")
+        rest = words[1:]
+        if name == "BSAFE":
+            if rest:
+                raise ValueError("BSAFE takes no arguments")
+            if not registry.sources_of(session_id):
+                raise ValueError(
+                    "action 'BSAFE': the session holds no source instrument "
+                    "(only drivers declared as sources are switched off)")
+        else:
+            if not rest:
+                raise ValueError(f"action '{text}': instrument missing")
+            target = rest[0].split(":", 1)[0]
+            _require_lock(registry.get(target), target, session_id)
+            wanted = {"ISAFE": 1, "IRAW": 2,
+                      "IWRITE": 2 if ":" in rest[0] else 3}[name]
+            if len(rest) < wanted or (name == "ISAFE" and len(rest) != 1):
+                raise ValueError(f"action '{text}': wrong number of arguments")
+        actions.append([name] + rest)
+    return actions
+
+
 async def handle_watch(args: list[str], context: dict = None) -> bytes:
-    """Handle IWATCH name resource interval_ms [MIN=val] [MAX=val]."""
+    """Handle IWATCH name resource interval_ms [MIN=val] [MAX=val] [DO action ...].
+
+    Without MIN/MAX it is a periodic read and takes no DO. With MIN/MAX the
+    DO is mandatory: a threshold always says what it does.
+      - DO action ...: each action is one string holding a command (ISAFE
+        name, BSAFE, IWRITE name resource value, IRAW name command). They run
+        in the written order when the threshold trips or the value cannot be
+        read, and the session is latched until BCLEAR.
+      - DO NONE: signal only. The event GUARD_SIGNAL is sent; nothing is
+        switched off and the session is not latched.
+    """
     if len(args) < 3:
         return RESPSerializer.error(
             "wrong number of arguments for 'IWATCH' command")
@@ -568,8 +689,12 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
 
     min_val: float | None = None
     max_val: float | None = None
-    for arg in args[3:]:
+    raw_actions: list[str] | None = None
+    for i, arg in enumerate(args[3:], start=3):
         upper = arg.upper()
+        if upper == "DO":
+            raw_actions = args[i + 1:]
+            break
         if upper.startswith("MIN="):
             try:
                 min_val = float(arg[4:])
@@ -583,6 +708,21 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
         else:
             return RESPSerializer.error(f"ERR unknown parameter '{arg}'")
 
+    guarded = min_val is not None or max_val is not None
+    if raw_actions is not None and not guarded:
+        return RESPSerializer.error("ERR DO requires MIN or MAX")
+    if guarded and raw_actions is None:
+        return RESPSerializer.error(
+            "ERR a threshold requires DO: the actions to run, "
+            "or DO NONE to signal only")
+    if raw_actions is not None and not raw_actions:
+        return RESPSerializer.error("ERR DO requires at least one action, or NONE")
+
+    signal_only = bool(raw_actions) and \
+        [a.strip().upper() for a in raw_actions] == ["NONE"]
+    if signal_only:
+        raw_actions = []
+
     registry = get_registry()
     try:
         inst = registry.get(name)
@@ -591,11 +731,78 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
             return RESPSerializer.error("NOTINIT instrument not READY")
         if resource not in inst.resources:
             return RESPSerializer.error(f"NORESOURCE unknown resource: {resource}")
+        actions = _check_actions(raw_actions or [], session_id)
+    except ValueError as e:
+        return RESPSerializer.error(f"ERR {e}")
     except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
         return _state_error(e)
 
     from .watch import get_watch_manager
-    get_watch_manager().start(inst, resource, interval_ms, min_val, max_val)
+    get_watch_manager().start(inst, resource, interval_ms, min_val, max_val,
+                              actions=actions, owner=session_id,
+                              signal_only=signal_only)
+    return RESPSerializer.simple_string("OK")
+
+
+async def handle_instrument_safe(args: list[str], context: dict = None) -> bytes:
+    """Handle ISAFE name — safe state of one instrument, lock and state kept."""
+    if len(args) != 1:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'ISAFE' command")
+
+    name = args[0]
+    registry = get_registry()
+    try:
+        _require_lock(registry.get(name), name, _session_id(context))
+        await registry.safe(name)
+        return RESPSerializer.simple_string("OK")
+    except FaultError as e:
+        await publish_instrument_event("FAULT", name,
+                                       reason="safe_state_failed")
+        return _state_error(e)
+    except (IdleError, LockedError, DriverError) as e:
+        return _state_error(e)
+
+
+async def handle_bench_safe(args: list[str], context: dict = None) -> bytes:
+    """Handle BSAFE — switch off every source of the session, keep the locks.
+
+    Only source instruments (SAFE_STATE_CRITICAL), in the order they were
+    added to the bench. Analysis instruments keep their configuration.
+    Every source is attempted; the answer lists those that are not safe.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BSAFE' command")
+
+    registry = get_registry()
+    session_id = _session_id(context)
+    if not registry.sources_of(session_id):
+        # Saying OK would let the caller believe something was switched off
+        return RESPSerializer.error(
+            "ERR no source instrument to switch off "
+            "(only drivers declared as sources are)")
+    failed = await registry.safe_sources(session_id)
+    for name, _ in failed:
+        await publish_instrument_event("FAULT", name,
+                                       reason="safe_state_failed")
+    if failed:
+        return _state_error(FaultError(
+            "not safe: " + "; ".join(error for _, error in failed)))
+    return RESPSerializer.simple_string("OK")
+
+
+async def handle_bench_clear(args: list[str], context: dict = None) -> bytes:
+    """Handle BCLEAR — "I have seen the trip, go on".
+
+    Reopens the instrument commands of the session and arms its guards again.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BCLEAR' command")
+
+    from .watch import get_watch_manager
+    get_watch_manager().clear(_session_id(context))
     return RESPSerializer.simple_string("OK")
 
 
@@ -1647,6 +1854,9 @@ dispatcher.register("IWAIT", handle_instrument_wait)
 dispatcher.register("IWATCH", handle_watch)
 dispatcher.register("IUNWATCH", handle_unwatch)
 dispatcher.register("IWATCHES", handle_watches)
+dispatcher.register("ISAFE", handle_instrument_safe)
+dispatcher.register("BSAFE", handle_bench_safe)
+dispatcher.register("BCLEAR", handle_bench_clear)
 dispatcher.register("IRESET", handle_instrument_reset)
 dispatcher.register("IALIGN", handle_align)
 dispatcher.register("DRIVER LIST", handle_driver_list)

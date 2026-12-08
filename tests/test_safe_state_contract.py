@@ -326,13 +326,15 @@ class TestGuardTripReportsSafeState:
         await handle_lock(["sim"], CTX)
         await handle_instrument_init(["sim"], CTX)
         inst = get_registry().get("sim")
+        # A guard without actions switches off the sources: make this one
+        inst.driver.SAFE_STATE_CRITICAL = True
         inst.driver._state["VOUT"] = "15.0"
         if break_safe_state:
             def boom():
                 raise DriverError("OUTP OFF: connection lost")
             inst.driver.safe_state = boom
         handler = self._subscriber()
-        await handle_watch(["sim", "VOUT", "100", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "100", "MAX=10.0", "DO", "BSAFE"], CTX)
         import asyncio
         await asyncio.sleep(0.35)
         return inst, self._guard_event(handler)
@@ -340,15 +342,18 @@ class TestGuardTripReportsSafeState:
     @pytest.mark.asyncio
     async def test_event_says_safe_state_ok(self):
         inst, ev = await self._trip(break_safe_state=False)
-        assert inst.state == InstrumentState.FAULT
+        # Switched off and still usable: a trip is not a fault of the instrument
+        assert inst.state == InstrumentState.READY
+        assert inst.driver._state["CH1"] == "0.0"
         assert ev is not None and ev["safe_state"] == "ok"
+        assert ev["cause"] == "15.0 > MAX 10"
 
     @pytest.mark.asyncio
     async def test_event_says_safe_state_failed(self):
         """The guard tripped but could not shut the instrument down: this must be visible."""
         inst, ev = await self._trip(break_safe_state=True)
         assert inst.state == InstrumentState.FAULT
-        assert ev is not None and ev["safe_state"].startswith("failed")
+        assert ev is not None and "safe_state failed" in ev["safe_state"]
         assert "connection lost" in ev["safe_state"]
 
 

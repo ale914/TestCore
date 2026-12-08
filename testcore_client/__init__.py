@@ -27,6 +27,7 @@ from testcore_client.exceptions import (
     NotInitError,
     FaultError,
     DriverError,
+    TrippedError,
     ProtocolError,
 )
 
@@ -44,5 +45,6 @@ __all__ = [
     "NotInitError",
     "FaultError",
     "DriverError",
+    "TrippedError",
     "ProtocolError",
 ]

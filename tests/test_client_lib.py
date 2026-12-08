@@ -24,6 +24,7 @@ from testcore_client import (
     LockedError,
     NotInitError,
     FaultError,
+    TrippedError,
 )
 
 
@@ -55,7 +56,10 @@ def server_port():
 
     def run():
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(srv.start())
+        try:
+            loop.run_until_complete(srv.start())
+        except (asyncio.CancelledError, RuntimeError):
+            pass                                   # stopped by the teardown
 
     t = threading.Thread(target=run, daemon=True)
     t.start()
@@ -65,6 +69,14 @@ def server_port():
     port = srv.server.sockets[0].getsockname()[1]
     yield port
 
+    # Stop the server for real before the next test. Sessions are numbered
+    # from 1 in every server and the registry is shared: a client handler
+    # left half closed would release, whenever it is collected, the
+    # instruments that session 1 of a later test has just locked.
+    try:
+        asyncio.run_coroutine_threadsafe(srv.stop(), loop).result(timeout=5)
+    except Exception:
+        pass
     loop.call_soon_threadsafe(loop.stop)
     t.join(timeout=2)
 
@@ -622,3 +634,54 @@ class TestPipeline:
         r2 = pipe.execute()
         assert r2 == [True, "a"]
         pipe.reset()
+
+
+class TestGuard:
+    """Guard actions, the trip latch and the safe commands, from the client."""
+
+    def _bench(self, tc):
+        for name in ("pm", "sg"):
+            tc.iadd(name, "dryrun")
+            tc.ilock(name)
+            tc.iinit(name)
+        registry = get_registry()
+        registry.get("sg").driver.SAFE_STATE_CRITICAL = True
+        return registry.get("pm"), registry.get("sg")
+
+    def test_trip_refusal_and_clear(self, tc):
+        pm, sg = self._bench(tc)
+        tc.iwrite("sg CH1", "10")
+        tc.iwrite("pm VOUT", "41.2")
+
+        assert tc.iwatch("pm VOUT", 100, max=40, do=["ISAFE sg"]) is True
+        assert tc.iwatches() == ["pm:VOUT:100:MAX=40.0:DO=1"]
+        time.sleep(0.35)
+
+        with pytest.raises(TrippedError) as refusal:
+            tc.iread("sg CH1")
+        assert "41.2 > MAX 40" in str(refusal.value)
+        assert sg.driver._state["CH1"] == "0.0"
+
+        pm.driver._state["VOUT"] = "10.0"
+        assert tc.bclear() is True
+        assert tc.iread("sg CH1") == "0.0"
+
+    def test_isafe_and_bsafe(self, tc):
+        _, sg = self._bench(tc)
+        tc.iwrite("sg CH1", "10")
+        assert tc.isafe("sg") is True
+        assert sg.driver._state["CH1"] == "0.0"
+
+        tc.iwrite("sg CH1", "10")
+        assert tc.bsafe() is True
+        assert sg.driver._state["CH1"] == "0.0"
+
+    def test_bsafe_failure_raises(self, tc):
+        _, sg = self._bench(tc)
+
+        def stuck():
+            raise RuntimeError("no confirmation")
+        sg.driver.safe_state = stuck
+
+        with pytest.raises(FaultError):
+            tc.bsafe()

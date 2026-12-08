@@ -182,7 +182,7 @@ class TestUnwatchOwnership:
     @pytest.mark.asyncio
     async def test_unwatch_resource_by_other_session_refused(self):
         await _ready()
-        await handle_watch(["sim", "VOUT", "500", "MAX=10"], OWNER)
+        await handle_watch(["sim", "VOUT", "500", "MAX=10", "DO", "NONE"], OWNER)
         r = await handle_unwatch(["sim", "VOUT"], OTHER)
         assert r.startswith(b"-LOCKED sim owned by session 1")
         assert get_watch_manager().has_watch("sim", "VOUT")

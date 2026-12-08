@@ -2178,3 +2178,130 @@ class TestMEAS:
         finally:
             await owner.close()
             await monitor.close()
+
+
+# ---------------------------------------------------------------------------
+# Control channel + observation channel
+# ---------------------------------------------------------------------------
+
+class TestControlAndObservationChannels:
+    """One connection commands in sequence, another one watches.
+
+    The guard trips while the control connection is waiting for a long
+    command: the source is switched off by the server, the observer is told at
+    once, and the controller is refused at its next instrument command.
+    """
+
+    async def _bench(self, control):
+        import time as _time
+        for name in ("pm", "sg", "sa"):
+            for words in (["IADD", name, "dryrun"], ["ILOCK", name],
+                          ["IINIT", name]):
+                await control.send(words)
+                assert await control.read() == "OK"
+        registry = get_registry()
+        pm, sg, sa = (registry.get(n) for n in ("pm", "sg", "sa"))
+        sg.driver.SAFE_STATE_CRITICAL = True
+        sg.driver._state["CH1"] = "10.0"
+
+        def slow_sweep(resource):
+            _time.sleep(0.8)
+            return "1.0"
+        sa.driver.read = slow_sweep
+        return pm, sg, sa
+
+    @staticmethod
+    async def _next_event(client, event_type, timeout):
+        """Read events until one of the given type arrives."""
+        import json
+        deadline = asyncio.get_event_loop().time() + timeout
+        while True:
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                raise TimeoutError(f"no {event_type} event in time")
+            data = await asyncio.wait_for(client.reader.read(4096), remaining)
+            for message in client.parser.feed(data):
+                if isinstance(message, list) and message[0] == "event":
+                    payload = json.loads(message[2])
+                    if payload.get("type") == event_type:
+                        return payload
+
+    @pytest.mark.asyncio
+    async def test_trip_during_a_long_command(self, server):
+        control = await Client.connect(server.test_port)
+        observer = await Client.connect(server.test_port)
+        dashboard = await Client.connect(server.test_port)
+        try:
+            pm, sg, sa = await self._bench(control)
+            await observer.send(["SUBSCRIBE", "instrument"])
+            await observer.read()
+
+            pm.driver._state["VOUT"] = "41.2"
+            await control.send(
+                ["IWATCH", "pm", "VOUT", "100", "MAX=40", "DO", "ISAFE sg"])
+            assert await control.read() == "OK"
+
+            # The controller starts a long command and waits for it
+            await control.send(["IREAD", "sa", "FREQ"])
+
+            # The observer is told while the controller is still waiting
+            event = await self._next_event(observer, "GUARD_FAULT", timeout=0.6)
+            assert event["instrument"] == "pm" and event["resource"] == "VOUT"
+            assert event["cause"] == "41.2 > MAX 40"
+            assert event["safe_state"] == "ok"
+            assert all(v == "0.0" for v in sg.driver._state.values())
+
+            # A passive read from a third connection does not wait either
+            await dashboard.send(["MGET", "pm", "VOUT"])
+            assert "41.2" in str(await dashboard.read(timeout=0.3))
+
+            # The long command ends normally...
+            assert await control.read(timeout=2.0) == "1.0"
+
+            # ...and the next instrument command is refused with the cause
+            await control.send(["IWRITE", "sg", "CH1", "10"])
+            refusal = str(await control.read())
+            assert "TRIPPED" in refusal and "41.2 > MAX 40" in refusal
+            assert sg.driver._state["CH1"] == "0.0"
+
+            # The controller confirms and goes on
+            pm.driver._state["VOUT"] = "10.0"
+            await control.send(["BCLEAR"])
+            assert await control.read() == "OK"
+            await control.send(["IWRITE", "sg", "CH1", "10"])
+            assert await control.read() == "OK"
+        finally:
+            for c in (control, observer, dashboard):
+                await c.close()
+
+    @pytest.mark.asyncio
+    async def test_guard_declared_from_the_command_line(self, server):
+        """Inline syntax, as typed in the console: actions are quoted strings."""
+        control = await Client.connect(server.test_port)
+        try:
+            pm, sg, _ = await self._bench(control)
+            pm.driver._state["VOUT"] = "41.2"
+            await control.send_inline(
+                'IWATCH pm VOUT 100 MAX=40 DO "IWRITE sg CH1 -80" "IRAW sg OUTP OFF"')
+            assert await control.read() == "OK"
+            await asyncio.sleep(0.35)
+            assert sg.driver._state["CH1"] == "-80"
+        finally:
+            await control.close()
+
+    @pytest.mark.asyncio
+    async def test_latch_goes_with_the_connection(self, server):
+        from testcore.watch import get_watch_manager
+        control = await Client.connect(server.test_port)
+        pm, _, _ = await self._bench(control)
+        pm.driver._state["VOUT"] = "41.2"
+        await control.send(["IWATCH", "pm", "VOUT", "100", "MAX=40", "DO", "BSAFE"])
+        await control.read()
+        await asyncio.sleep(0.35)
+        assert get_watch_manager()._trips
+
+        await control.close()
+        await asyncio.sleep(0.2)
+
+        assert not get_watch_manager()._trips
+        assert not get_watch_manager()._watches

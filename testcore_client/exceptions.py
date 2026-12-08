@@ -48,6 +48,14 @@ class DriverError(InstrumentError):
     """Server returned -DRIVER (driver-level error)."""
 
 
+class TrippedError(InstrumentError):
+    """Server returned -TRIPPED: a watch guard of this session fired.
+
+    The server has already run the actions of the guard. Instrument commands
+    are refused until bclear(). The message carries the cause.
+    """
+
+
 # Prefix → exception class mapping
 _ERROR_MAP = {
     "READONLY": ReadOnlyError,
@@ -57,6 +65,7 @@ _ERROR_MAP = {
     "FAULT": FaultError,
     "UNRESPONSIVE": FaultError,
     "DRIVER": DriverError,
+    "TRIPPED": TrippedError,
 }
 
 

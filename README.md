@@ -716,23 +716,46 @@ MKEYS pm1            →  ["pm1 POWER"]
 
 ### Watch Guard Commands
 
-The watch guard system registers background tasks that read hardware resources at a fixed interval and apply safety thresholds. If a reading falls outside the specified range, the server immediately calls `safe_state()` on the instrument, transitions it to `FAULT`, and marks the MEAS entry `GUARD_FAULT`. No client action required — the guard runs as long as the instrument is `READY`.
+The watch guard system registers background tasks that read hardware resources at a fixed interval and apply safety thresholds. It is the one thing that runs in parallel to the commands of the controller: if a reading falls outside the range, or cannot be taken, the server runs the actions declared with the guard (or switches off every source), marks the MEAS entry `GUARD_FAULT`, and refuses the instrument commands of the session with `-TRIPPED …` until it sends `BCLEAR`. The reflex is in the server; what to do next is up to the client.
 
 Watch guards complement MEAS: instead of the client polling and reacting, the server monitors and acts automatically.
 
-#### IWATCH name resource interval_ms [MIN=val] [MAX=val]
-Registers a background guard on `instrument:resource`. Polls every `interval_ms` milliseconds (minimum 100 ms). Optional `MIN` and `MAX` thresholds trigger safe_state on violation. **Requires lock + READY.**
+#### IWATCH name resource interval_ms [MIN=val] [MAX=val] [DO action ...]
+Registers a periodic read of `instrument:resource`, every `interval_ms` milliseconds (minimum 100 ms). With `MIN` and/or `MAX` it is a guard, and **`DO` is mandatory**: a threshold always says what it does. `DO NONE` signals only (event `GUARD_SIGNAL`, once per excursion; nothing switched off, nobody blocked). Otherwise `DO` is followed by the actions, one quoted command line each: `ISAFE name`, `BSAFE`, `IWRITE name resource value`, `IRAW name command`. They are checked when the guard is declared (the instruments must be locked by the caller) and run in the written order when it trips. **Requires lock + READY.**
 
 Registering a watch on an already-watched resource replaces the previous watch.
 ```
-IWATCH psu VOLTAGE 500 MIN=3.0 MAX=3.6    →  +OK   (guard with thresholds)
+IWATCH psu VOLTAGE 500 MIN=3.0 MAX=3.6 DO NONE  →  +OK   (signal only)
+IWATCH psu VOLTAGE 500 MIN=3.0 MAX=3.6    →  -ERR a threshold requires DO: the actions to run, or DO NONE to signal only
 IWATCH psu CURRENT 200                     →  +OK   (polling only, no thresholds)
+IWATCH pm POWER 500 MAX=40 DO "ISAFE sg"   →  +OK   (power meter over 40 dBm: generator off)
+IWATCH psu IDRAIN 200 MAX=1.5 DO "ISAFE sg" "IWRITE psu DRAIN_OUT OFF" "IWRITE psu GATE_OUT OFF"
+IWATCH psu IDRAIN 200 MAX=2.0 DO "BSAFE"   →  +OK   (every source off)
 ```
 
 Each poll:
 1. Reads the resource via `_call_driver()` (serialized by instrument lock)
 2. Stores the result as a MEAS entry (`OK` status)
-3. Checks thresholds — if violated: `safe_state()` → `FAULT` → MEAS `GUARD_FAULT`
+3. Checks thresholds. The guard trips if the value is out of range, **is not a number, cannot be read, or the instrument is no longer `READY`**: losing the safety measurement counts as exceeding the limit
+4. Publishes the events, after the reflex and without waiting for the subscribers
+
+On a trip, in this order:
+1. the session that declared the guard is latched: `IREAD`, `IWRITE`, `IRAW`, `IMREAD`, `IWAIT`, `ILOAD`, `ISAVE` answer `-TRIPPED pm POWER: 41.2 > MAX 40 at 03:12:05; confirm with BCLEAR`
+2. the actions run in order. If one fails, the list stops and every source of the session is switched off (as `BSAFE`)
+3. events: `meas` with status `GUARD_FAULT`, and `GUARD_FAULT` on the `instrument` channel with `cause`, `actions`, `safe_state` (`ok` or what could not be done)
+
+If an action failed, the refusal says what failed and what was done instead: `…; actions failed: <text>`.
+
+The instrument that was read is not touched and stays `READY`. The guard that tripped is disarmed until `BCLEAR`; the other guards stay armed. Actions are plain command lines, with no waits and no conditions: a longer procedure is the client's job, after it learns of the trip. A guard trips at the first reading out of range.
+
+#### ISAFE name
+Puts one instrument in its safe state; the lock and the state are kept. **Requires lock.** `-FAULT …` if the instrument could not be made safe.
+
+#### BSAFE
+Switches off every **source** instrument locked by the session (drivers with `SAFE_STATE_CRITICAL`), in the order they were added to the bench, and keeps the locks. Analysis instruments keep their configuration. Every source is attempted: `-FAULT not safe: …` lists the failures. With no source held it answers `-ERR no source instrument to switch off`. `generic_scpi` is not a source: an instrument that matters for safety needs its own driver.
+
+#### BCLEAR
+"I have seen the trip, go on": reopens the instrument commands of the session and arms its guards again. If the value is still out of range, the guard trips again at the next reading.
 
 #### IUNWATCH name resource | name ALL | ALL
 Stops one or more watch guards. **Requires lock (owner only)**; `IUNWATCH ALL` acts on the caller's instruments. The stopped resource's MEAS entry is marked `STALE`.
@@ -745,14 +768,16 @@ IUNWATCH ALL             →  +OK   (stop all watches on all instruments this se
 #### IWATCHES [instrument]
 Lists registered watches. Without argument, returns all. With instrument name, filters to that instrument.
 ```
-IWATCHES          →  ["psu:VOLTAGE 500ms MIN=3.0 MAX=3.6", "psu:CURRENT 200ms"]
-IWATCHES psu      →  ["psu:VOLTAGE 500ms MIN=3.0 MAX=3.6", "psu:CURRENT 200ms"]
+IWATCHES          →  ["psu:VOLTAGE:500:MIN=3.0:MAX=3.6", "psu:CURRENT:200", "pm:POWER:500:MAX=40.0:DO=1:TRIPPED", "pa:TEMP:1000:MAX=70.0:DO=NONE"]
+IWATCHES psu      →  ["psu:VOLTAGE:500:MIN=3.0:MAX=3.6", "psu:CURRENT:200"]
 ```
+`DO=<n>` is the number of actions; `TRIPPED` marks a guard that fired and waits for `BCLEAR`.
 
 #### Watch lifecycle
 - **IUNLOCK** — stops all watches on the instrument before releasing the lock
 - **IREMOVE** — stops all watches before disconnecting the driver
-- **IRESET** — brings the instrument to `LOCKED`; a watch registered before the fault resumes polling when the instrument is `READY` again (after `IINIT` or `IALIGN`)
+- **IRESET** — brings the instrument to `LOCKED`; a watch registered before the fault resumes polling when the instrument is `READY` again (after `IINIT` or `IALIGN`). A guard on an instrument that is not `READY` trips
+- **Two connections** — a client that must know of a trip at once opens a second connection and subscribes to `instrument`: the event arrives while the first one is waiting for a long command. Passive commands (`MGET`, `MGETALL`, `KGET`, `PING` …) never wait for an instrument command
 - **Client disconnect** — IUNLOCK cascade stops all watches for all instruments owned by the session
 
 ### Bench Introspection
@@ -953,7 +978,7 @@ The 2 s timeout is set on the transport of the instrument being made safe only a
 ## Running Tests
 
 ```bash
-python -m pytest tests/ -v          # 769 tests
+python -m pytest tests/ -v          # 836 tests
 python -m pytest tests/ --tb=short  # compact output
 python -m pytest tests/ -k "monitor"  # filter by name
 ```

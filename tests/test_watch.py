@@ -40,6 +40,7 @@ def reset_all():
     wm = get_watch_manager()
     wm.stop_all()
     wm._watches.clear()
+    wm._trips.clear()
 
 
 async def _setup_ready_instrument(name="sim"):
@@ -114,7 +115,7 @@ class TestIWatchValidation:
     @pytest.mark.asyncio
     async def test_valid_registration(self):
         await _setup_ready_instrument()
-        r = await handle_watch(["sim", "VOUT", "500", "MAX=10.0"], CTX)
+        r = await handle_watch(["sim", "VOUT", "500", "MAX=10.0", "DO", "NONE"], CTX)
         assert r == b"+OK\r\n"
         assert get_watch_manager().has_watch("sim", "VOUT")
 
@@ -127,9 +128,9 @@ class TestIWatchValidation:
     @pytest.mark.asyncio
     async def test_duplicate_watch_replaced(self):
         await _setup_ready_instrument()
-        await handle_watch(["sim", "VOUT", "500", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "500", "MAX=10.0", "DO", "NONE"], CTX)
         old_task = get_watch_manager()._watches["sim"]["VOUT"].task
-        await handle_watch(["sim", "VOUT", "1000", "MAX=20.0"], CTX)
+        await handle_watch(["sim", "VOUT", "1000", "MAX=20.0", "DO", "NONE"], CTX)
         new_entry = get_watch_manager()._watches["sim"]["VOUT"]
         assert new_entry.interval_ms == 1000
         assert new_entry.max_val == 20.0
@@ -203,7 +204,7 @@ class TestIWatches:
     @pytest.mark.asyncio
     async def test_lists_registered(self):
         await _setup_ready_instrument()
-        await handle_watch(["sim", "VOUT", "500", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "500", "MAX=10.0", "DO", "NONE"], CTX)
         r = await handle_watches([], CTX)
         assert b"sim" in r
         assert b"VOUT" in r
@@ -266,30 +267,35 @@ class TestWatchPolling:
 # ---------------------------------------------------------------------------
 
 class TestGuardTrip:
+    """What a trip does to the instrument that was read.
+
+    The reflex itself (actions, latch, BCLEAR) is covered in test_guard.py.
+    """
 
     @pytest.mark.asyncio
     async def test_guard_trip_max(self):
-        """Value above MAX triggers safe_state + FAULT."""
+        """Value above MAX trips: the session is latched, the instrument is not faulted."""
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "15.0"  # above MAX=10
 
-        await handle_watch(["sim", "VOUT", "100", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "100", "MAX=10.0", "DO", "IWRITE sim CH1 0"], CTX)
         await asyncio.sleep(0.35)
 
-        assert inst.state == InstrumentState.FAULT
+        assert get_watch_manager().trip_for(1) is not None
+        assert inst.state == InstrumentState.READY
         meas = get_store().get_meas("sim", "VOUT")
         assert meas.status == "GUARD_FAULT"
 
     @pytest.mark.asyncio
     async def test_guard_trip_min(self):
-        """Value below MIN triggers safe_state + FAULT."""
+        """Value below MIN trips."""
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "1.0"  # below MIN=3.2
 
-        await handle_watch(["sim", "VOUT", "100", "MIN=3.2"], CTX)
+        await handle_watch(["sim", "VOUT", "100", "MIN=3.2", "DO", "IWRITE sim CH1 0"], CTX)
         await asyncio.sleep(0.35)
 
-        assert inst.state == InstrumentState.FAULT
+        assert "MIN" in get_watch_manager().trip_for(1).cause
 
     @pytest.mark.asyncio
     async def test_no_trip_within_range(self):
@@ -297,9 +303,10 @@ class TestGuardTrip:
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "5.0"
 
-        await handle_watch(["sim", "VOUT", "100", "MIN=3.0", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "100", "MIN=3.0", "MAX=10.0", "DO", "NONE"], CTX)
         await asyncio.sleep(0.35)
 
+        assert get_watch_manager().trip_for(1) is None
         assert inst.state == InstrumentState.READY
 
     @pytest.mark.asyncio
@@ -311,31 +318,27 @@ class TestGuardTrip:
         await handle_watch(["sim", "VOUT", "100"], CTX)
         await asyncio.sleep(0.35)
 
+        assert get_watch_manager().trip_for(1) is None
         assert inst.state == InstrumentState.READY
 
     @pytest.mark.asyncio
-    async def test_guard_resumes_after_ireset(self):
-        """After IRESET + IINIT, guard resumes reading (no trip since value fixed)."""
-        from testcore.commands import handle_instrument_reset, handle_instrument_init
+    async def test_watch_keeps_reading_after_a_trip(self):
+        """A tripped guard goes on reading: whoever observes sees the value come back."""
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "15.0"
 
-        await handle_watch(["sim", "VOUT", "100", "MAX=10.0"], CTX)
+        await handle_watch(["sim", "VOUT", "100", "MAX=10.0", "DO", "IWRITE sim CH1 0"], CTX)
         await asyncio.sleep(0.35)
+        assert get_store().get_meas("sim", "VOUT").status == "GUARD_FAULT"
 
-        assert inst.state == InstrumentState.FAULT
-
-        # Reset, re-init, then fix value (reset reinitializes driver state)
-        await handle_instrument_reset(["sim"], CTX)
-        await handle_instrument_init(["sim"], CTX)
         inst.driver._state["VOUT"] = "5.0"
-
-        assert inst.state == InstrumentState.READY
-
         await asyncio.sleep(0.35)
+
         meas = get_store().get_meas("sim", "VOUT")
         assert meas.value == "5.0"
         assert meas.status == "OK"
+        # In range again, but only the controller reopens the commands
+        assert get_watch_manager().trip_for(1) is not None
 
 
 # ---------------------------------------------------------------------------

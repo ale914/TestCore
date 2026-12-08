@@ -146,12 +146,33 @@ class ClientHandler:
         self.writer.write(data)
         await self.writer.drain()
 
+    def drop(self, reason: str) -> None:
+        """Cut a client that does not read what the server sends it.
+
+        Aborting the transport ends the read loop, and close() then does the
+        normal cleanup (locks, subscriptions).
+        """
+        logger.warning(f"Client {self.client_id} dropped: {reason}")
+        try:
+            self.writer.transport.abort()
+        except Exception:
+            pass
+
     async def close(self):
         """Close client connection and release all held locks."""
         if not self.running:
             return
 
         self.running = False
+
+        # A trip latch belongs to the session: it goes with it
+        try:
+            from .watch import get_watch_manager
+            get_watch_manager().forget_session(self.client_id)
+        except Exception as e:
+            logger.error(
+                f"Client {self.client_id} disconnect: "
+                f"failed to drop the trip latch: {e}")
 
         # Release all locks held by this session (spec §9.1)
         try:
@@ -260,14 +281,14 @@ class TestCoreServer:
 
     async def broadcast_monitors(self, data: bytes):
         """Send data to all MONITOR clients. Remove dead ones."""
-        dead = []
-        for handler in self.monitors:
-            try:
-                await handler._write(data)
-            except Exception:
-                dead.append(handler)
-        for handler in dead:
-            self.monitors.discard(handler)
+        from .events import send_or_drop
+        for handler in list(self.monitors):
+            # A MONITOR client that stops reading must not hold every command
+            if not await send_or_drop(handler, data):
+                self.monitors.discard(handler)
+                drop = getattr(handler, "drop", None)
+                if callable(drop):
+                    drop("monitor line not delivered")
 
     async def start(self):
         """Start the server."""

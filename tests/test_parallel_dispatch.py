@@ -52,9 +52,11 @@ class TestSerialDispatch:
 
     @pytest.mark.asyncio
     async def test_dispatch_lock_created_on_first_call(self):
-        """Dispatch lock is lazily created on first dispatch."""
+        """Dispatch lock is lazily created by the first command that acts on the bench."""
         dispatcher._dispatch_lock = None
-        await dispatcher.dispatch(["PING"], {})
+        await dispatcher.dispatch(["PING"], {})            # passive: no queue
+        assert dispatcher._dispatch_lock is None
+        await dispatcher.dispatch(["KSET", "k", "v"], {"session_id": 1})
         assert dispatcher._dispatch_lock is not None
 
     @pytest.mark.asyncio

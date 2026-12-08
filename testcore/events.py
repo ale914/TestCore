@@ -19,6 +19,7 @@ Event channels:
                   e.g. meas:vsg:CH1:FREQ
 """
 from __future__ import annotations
+import asyncio
 
 import fnmatch
 import json
@@ -65,6 +66,35 @@ def is_valid_channel(channel: str) -> bool:
     """Check if channel (with optional kv filter) is valid."""
     base, _ = _parse_channel(channel)
     return base in VALID_CHANNELS
+
+
+# How long an event (or a MONITOR line) may wait for one client. A client that
+# stops reading fills its buffers; without a limit the publisher would wait
+# for it forever, and the publisher can be a watch guard.
+SLOW_CLIENT_TIMEOUT = 1.0
+
+
+async def send_or_drop(handler, data: bytes) -> bool:
+    """Send data to a client that must not be able to hold the server.
+
+    Returns False if the client is gone or does not take the data within
+    SLOW_CLIENT_TIMEOUT: the caller must then drop it.
+    """
+    try:
+        await asyncio.wait_for(handler._write(data), timeout=SLOW_CLIENT_TIMEOUT)
+        return True
+    except Exception:
+        return False
+
+
+def _drop(handler, reason: str) -> None:
+    """Close the connection of a client that was dropped."""
+    drop = getattr(handler, "drop", None)
+    if callable(drop):
+        try:
+            drop(reason)
+        except Exception:
+            pass
 
 
 class _Subscription:
@@ -172,22 +202,20 @@ class EventBus:
         message = RESPSerializer.array(["event", channel, json_payload])
 
         delivered = 0
-        dead = []
-        for sub in subs:
+        # A copy: dropping a subscriber changes the set while we walk it
+        for sub in list(subs):
             # Apply filter
             if sub.pattern is not None and filter_key is not None:
                 if not fnmatch.fnmatch(filter_key, sub.pattern):
                     continue
 
-            try:
-                await sub.handler._write(message)
+            if await send_or_drop(sub.handler, message):
                 delivered += 1
-            except Exception:
-                dead.append(sub)
-
-        # Clean up dead subscribers
-        if dead:
-            subs.difference_update(dead)
+            else:
+                # Dead or not reading: remove it from every channel, so that
+                # the next event does not wait for it again, and close it
+                self.unsubscribe_all(sub.handler)
+                _drop(sub.handler, "event not delivered")
 
         return delivered
 

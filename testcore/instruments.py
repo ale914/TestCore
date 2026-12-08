@@ -336,6 +336,52 @@ class InstrumentRegistry:
         inst.state = InstrumentState.LOCKED
         inst.resources = []
 
+    async def safe(self, name: str) -> None:
+        """Put one instrument in its safe state and keep it as it is (ISAFE).
+
+        Unlike unlock(), the call goes through _call_driver(): it waits for
+        the exchange in progress on that instrument and runs in a thread, so a
+        watch guard can use it while the controller is busy elsewhere.
+
+        A failure means the instrument is NOT safe: state -> FAULT (or
+        UNRESPONSIVE on timeout) and FaultError.
+        """
+        inst = self._get(name)
+        try:
+            await self._call_driver(inst, inst.driver.safe_state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if inst.state != InstrumentState.UNRESPONSIVE:
+                inst.state = InstrumentState.FAULT
+            inst.total_errors += 1
+            logger.error(f"safe_state FAILED on {name}: {e}")
+            raise FaultError(
+                f"{name} safe_state failed: {e}; requires IRESET")
+
+    def sources_of(self, session_id: int) -> list[str]:
+        """Source instruments owned by a session, in the order they were added.
+
+        The order is the shutdown order: the bench file lists them on purpose
+        (on an amplifier: RF first, then drain, then gate).
+        """
+        return [name for name, inst in self._instruments.items()
+                if inst.lock_owner == session_id
+                and getattr(inst.driver, "SAFE_STATE_CRITICAL", False)]
+
+    async def safe_sources(self, session_id: int) -> list[tuple[str, str]]:
+        """Switch off every source of a session (BSAFE). Analysis instruments
+        are not touched. Every source is attempted; returns [(name, error)]
+        for those that could not be made safe.
+        """
+        failed = []
+        for name in self.sources_of(session_id):
+            try:
+                await self.safe(name)
+            except FaultError as e:
+                failed.append((name, str(e)))
+        return failed
+
     async def _tracked_call(self, inst: Instrument, func, *args,
                             timeout=None):
         """Call driver method with timing, error tracking, and FAULT handling."""
