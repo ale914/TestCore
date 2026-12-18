@@ -1,0 +1,6 @@
+# Test frequencies [Hz], one per line (read with read_list("freqs.txt"))
+900e6
+925e6
+950e6
+1800e6
+1850e6

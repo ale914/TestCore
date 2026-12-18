@@ -1,0 +1,7 @@
+# TC Sequencer: what the program writes while it runs stays out of git
+.venv/
+logs/
+state/
+test_output/
+data/*.db
+__pycache__/

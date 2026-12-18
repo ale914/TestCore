@@ -1025,6 +1025,17 @@ python -m pytest tests/ -k "monitor"  # filter by name
 
 ---
 
+## TC Sequencer (accessory)
+
+The folder [`sequencer/`](sequencer/README.md) holds **TC Sequencer (TCSeq)**, a graphical editor
+and runner of test sequences built on TestCore. It is a prototype, documented in Italian. It is
+not part of the `testcore` package: it has its own virtual environment (PySide6), it reaches the
+instruments only through TestCore, as the controller of the bench, and if no server answers it
+starts one from this repository. It shows what a client of TestCore needs: one control
+connection, one observation connection for the events, the guards armed with `IWATCH … DO`.
+
+---
+
 
 ## License
 

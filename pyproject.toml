@@ -38,3 +38,4 @@ timeout = 10
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["testcore*", "testcore_client*"]   # sequencer/ is an accessory, not part of the package
