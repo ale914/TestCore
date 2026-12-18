@@ -4,7 +4,7 @@
 
 """TestCore - Command server for test hardware."""
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 
 from .base_driver import BaseDriver, ScpiDriver, DriverError, TransportTimeout
 
