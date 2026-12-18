@@ -29,19 +29,16 @@ class InstrumentError(TestCoreError):
 
 
 class IdleError(InstrumentError):
-    """Server returned -IDLE (instrument not locked)."""
+    """Server returned -IDLE: nobody holds the bench, btake() first."""
 
 
 class LockedError(InstrumentError):
-    """Server returned -LOCKED (instrument locked by another session)."""
-
-
-class NotInitError(InstrumentError):
-    """Server returned -NOTINIT (instrument not initialized)."""
+    """Server returned -LOCKED: the bench is held by another connection."""
 
 
 class FaultError(InstrumentError):
-    """Server returned -FAULT or -UNRESPONSIVE."""
+    """Server returned -FAULT: the instrument does not answer (ireconnect()),
+    or it could not be made safe."""
 
 
 class DriverError(InstrumentError):
@@ -49,7 +46,7 @@ class DriverError(InstrumentError):
 
 
 class TrippedError(InstrumentError):
-    """Server returned -TRIPPED: a watch guard of this session fired.
+    """Server returned -TRIPPED: a watch guard fired.
 
     The server has already run the actions of the guard. Instrument commands
     are refused until bclear(). The message carries the cause.
@@ -61,9 +58,7 @@ _ERROR_MAP = {
     "READONLY": ReadOnlyError,
     "IDLE": IdleError,
     "LOCKED": LockedError,
-    "NOTINIT": NotInitError,
     "FAULT": FaultError,
-    "UNRESPONSIVE": FaultError,
     "DRIVER": DriverError,
     "TRIPPED": TrippedError,
 }

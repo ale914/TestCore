@@ -10,6 +10,7 @@ with the real RESPParser.  This exercises the full dispatch pipeline end-to-end.
 """
 
 import asyncio
+import json
 import pytest
 from testcore.server import TestCoreServer
 from testcore.protocol import RESPParser, RESPSerializer
@@ -29,11 +30,6 @@ def reset_state():
     store._owners.clear()
     store._meas.clear()
     registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
     registry._instruments.clear()
     # Reset event bus
     import testcore.events as events_mod
@@ -454,118 +450,124 @@ class TestKVWorkflow:
 # ---------------------------------------------------------------------------
 
 class TestInstrumentLifecycle:
-    """End-to-end instrument add / lock / init / read / unlock flow."""
+    """End-to-end over real sockets: take the bench, use it, lose it."""
+
+    @staticmethod
+    async def _ok(client, *words):
+        await client.send(list(words))
+        assert await client.read() == "OK"
+
+    @staticmethod
+    async def _binfo(client):
+        await client.send(["BINFO"])
+        return json.loads(await client.read())
 
     @pytest.mark.asyncio
     async def test_full_lifecycle(self, server):
         c = await Client.connect(server.test_port)
         try:
-            # Add instrument
-            await c.send(["IADD", "vsg", "dryrun"])
-            resp = await c.read()
-            assert resp == "OK"
+            await c.send(["BTAKE"])
+            doc = json.loads(await c.read())
+            assert doc["owner"]["session"] == 1
 
-            # List instruments
+            await self._ok(c, "IADD", "vsg", "dryrun")
             await c.send(["ILIST"])
-            resp = await c.read()
-            assert isinstance(resp, list)
-            assert "vsg" in resp
+            assert await c.read() == ["vsg"]
 
-            # Lock
-            await c.send(["ILOCK", "vsg"])
-            assert await c.read() == "OK"
-
-            # Init
-            await c.send(["IINIT", "vsg"])
-            assert await c.read() == "OK"
-
-            # Read resource
+            # No state to go through: a read works straight away
             await c.send(["IREAD", "vsg:VOUT"])
-            resp = await c.read()
-            assert resp is not None
+            assert await c.read() == "0.0"
 
-            # Unlock (triggers safe_state)
-            await c.send(["IUNLOCK", "vsg"])
-            assert await c.read() == "OK"
+            await self._ok(c, "IINIT", "vsg")
+            await self._ok(c, "IWRITE", "vsg:VOUT", "3.3")
+            await c.send(["IREAD", "vsg", "VOUT"])
+            assert await c.read() == "3.3"
 
-            # Remove
-            await c.send(["IREMOVE", "vsg"])
-            assert await c.read() == "OK"
+            await self._ok(c, "BRELEASE")              # every instrument safe
+            assert get_registry().get("vsg").driver.read("VOUT") == "0.0"
+
+            await c.send(["BTAKE"])
+            await c.read()
+            await self._ok(c, "IREMOVE", "vsg")
         finally:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_lock_prevents_other_client(self, server):
+    async def test_bench_is_taken_by_one_connection(self, server):
+        """The second connection is refused with who holds the bench and
+        since when, and gets it once the first releases."""
         a = await Client.connect(server.test_port)
         b = await Client.connect(server.test_port)
         try:
-            await a.send(["IADD", "scope", "dryrun"])
-            assert await a.read() == "OK"
+            await self._ok(a, "CLIENT", "NAME", "TCSeq")
+            await a.send(["BTAKE"])
+            await a.read()
+            await self._ok(a, "IADD", "scope", "dryrun")
 
-            # A locks
-            await a.send(["ILOCK", "scope"])
-            assert await a.read() == "OK"
-
-            # B tries to lock — should fail
-            await b.send(["ILOCK", "scope"])
+            await b.send(["BTAKE"])
             resp = await b.read()
-            assert "ERR" in resp or "LOCKED" in resp
+            assert resp.startswith("ERR_LOCKED bench in use by TCSeq (session 1) since ")
 
-            # A unlocks
-            await a.send(["IUNLOCK", "scope"])
-            assert await a.read() == "OK"
+            # b is an observer: it sees, it does not touch
+            await b.send(["IREAD", "scope", "CH1"])
+            assert (await b.read()).startswith("ERR_LOCKED bench in use by TCSeq")
+            await b.send(["IRESOURCES", "scope"])
+            assert "CH1" in await b.read()
+            doc = await self._binfo(b)
+            assert doc["owner"]["name"] == "TCSeq"
+            assert doc["instruments"]["scope"]["state"] == "OK"
 
-            # Now B can lock
-            await b.send(["ILOCK", "scope"])
-            assert await b.read() == "OK"
+            await self._ok(a, "BRELEASE")
 
-            await b.send(["IUNLOCK", "scope"])
-            await b.read()
+            await b.send(["BTAKE"])
+            doc = json.loads(await b.read())
+            assert doc["owner"]["session"] == 2
+            assert doc["last_loss"]["cause"] == "released"
+            assert doc["last_loss"]["name"] == "TCSeq"
+            await b.send(["IREAD", "scope", "CH1"])
+            assert await b.read() == "0.0"
         finally:
             await a.close()
             await b.close()
 
     @pytest.mark.asyncio
-    async def test_disconnect_releases_lock(self, server):
-        """When a client disconnects, its locks are auto-released."""
+    async def test_disconnect_loses_the_bench_and_makes_it_safe(self, server):
+        """The controller's connection drops: every instrument safe, watches
+        stopped, bench free, cause written."""
         a = await Client.connect(server.test_port)
         b = await Client.connect(server.test_port)
         try:
-            await a.send(["IADD", "dmm", "dryrun"])
-            assert await a.read() == "OK"
+            await a.send(["BTAKE"])
+            await a.read()
+            await self._ok(a, "IADD", "psu", "dryrun")
+            await self._ok(a, "IWRITE", "psu", "VOUT", "28")
+            await self._ok(a, "IWATCH", "psu", "VOUT", "100")
 
-            await a.send(["ILOCK", "dmm"])
-            assert await a.read() == "OK"
+            await a.close()                            # abruptly
+            await asyncio.sleep(0.2)
 
-            # A disconnects abruptly
-            await a.close()
-            await asyncio.sleep(0.2)  # give server time to clean up
+            doc = await self._binfo(b)
+            assert doc["owner"] is None
+            assert doc["last_loss"]["cause"] == "connection closed"
+            assert doc["last_loss"]["not_safe"] == []
+            assert doc["instruments"]["psu"]["watches"] == 0
+            assert get_registry().get("psu").driver.read("VOUT") == "0.0"
 
-            # B should now be able to lock
-            await b.send(["ILOCK", "dmm"])
-            assert await b.read() == "OK"
-
-            await b.send(["IUNLOCK", "dmm"])
-            await b.read()
+            await b.send(["BTAKE"])
+            assert json.loads(await b.read())["owner"]["session"] == 2
         finally:
-            try:
-                await b.close()
-            except Exception:
-                pass
+            await b.close()
 
     @pytest.mark.asyncio
     async def test_disconnect_with_failed_safe_state_is_recoverable(self, server):
-        """The owner disconnects and safe_state() fails: the instrument is FAULT
-        without owner, and another client can take it back (ILOCK + IRESET + IINIT)."""
+        """The controller disconnects and a safe state fails: the bench is
+        free anyway, the next one sees the warning and recovers."""
         a = await Client.connect(server.test_port)
         b = await Client.connect(server.test_port)
         try:
-            await a.send(["IADD", "dmm", "dryrun"])
-            assert await a.read() == "OK"
-            await a.send(["ILOCK", "dmm"])
-            assert await a.read() == "OK"
-            await a.send(["IINIT", "dmm"])
-            assert await a.read() == "OK"
+            await a.send(["BTAKE"])
+            await a.read()
+            await self._ok(a, "IADD", "dmm", "dryrun")
 
             inst = get_registry().get("dmm")
             original = inst.driver.safe_state
@@ -576,24 +578,20 @@ class TestInstrumentLifecycle:
 
             await a.close()
             await asyncio.sleep(0.2)  # give server time to clean up
-
-            await b.send(["BENCH"])
-            assert await b.read() == ["dmm FAULT owner=- watches=0 health=off"]
-
-            # IRESET needs the lock: a faulted instrument nobody owns is lockable
-            await b.send(["IRESET", "dmm"])
-            assert "IDLE" in str(await b.read())
             inst.driver.safe_state = original
-            await b.send(["ILOCK", "dmm"])
-            assert await b.read() == "OK"
-            await b.send(["IRESET", "dmm"])
-            assert await b.read() == "OK"
-            await b.send(["IINIT", "dmm"])
-            assert await b.read() == "OK"
+
+            await b.send(["BTAKE"])
+            doc = json.loads(await b.read())
+            assert doc["last_loss"]["not_safe"] == ["dmm"]
+            assert doc["instruments"]["dmm"]["state"] == "FAULT"
+            assert "output stage stuck" in doc["instruments"]["dmm"]["reason"]
+
+            await b.send(["IREAD", "dmm", "CH1"])
+            assert (await b.read()).startswith("ERR_FAULT dmm is FAULT")
+            await self._ok(b, "IRECONNECT", "dmm")
             await b.send(["IREAD", "dmm", "CH1"])
             assert await b.read() == "0.0"
-            await b.send(["IUNLOCK", "dmm"])
-            assert await b.read() == "OK"
+            await self._ok(b, "BRELEASE")
         finally:
             try:
                 await b.close()
@@ -601,42 +599,25 @@ class TestInstrumentLifecycle:
                 pass
 
     @pytest.mark.asyncio
-    async def test_iinfo(self, server):
+    async def test_instrument_commands_need_the_bench(self, server):
         c = await Client.connect(server.test_port)
         try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            await c.send(["IINFO", "vsg"])
-            resp = await c.read()
-            assert isinstance(resp, str)
-            assert "name:vsg" in resp
-            assert "state:" in resp
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iresources(self, server):
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            await c.send(["IRESOURCES", "vsg"])
-            resp = await c.read()
-            assert isinstance(resp, list)
-            assert len(resp) > 0  # dryrun has simulated resources
+            for words in (["IADD", "vsg", "dryrun"], ["IREAD", "vsg:VOUT"],
+                          ["IWRITE", "vsg:VOUT", "1.0"], ["IINIT", "vsg"],
+                          ["BRELEASE"]):
+                await c.send(words)
+                assert await c.read() == "ERR_IDLE bench not taken: BTAKE first"
         finally:
             await c.close()
 
     @pytest.mark.asyncio
     async def test_idrivers(self, server):
-        """IDRIVERS lists loaded drivers."""
+        """DRIVER LIST lists loaded drivers."""
         c = await Client.connect(server.test_port)
         try:
-            # After IADD, the driver should appear in loaded list
-            await c.send(["IADD", "vsg", "dryrun"])
+            await c.send(["BTAKE"])
             await c.read()
+            await self._ok(c, "IADD", "vsg", "dryrun")
 
             await c.send(["DRIVER", "LIST"])
             resp = await c.read()
@@ -646,72 +627,15 @@ class TestInstrumentLifecycle:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_ilocks_empty_then_populated(self, server):
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["ILOCKED"])
-            resp = await c.read()
-            assert isinstance(resp, list)
-            assert len(resp) == 0
-
-            await c.send(["IADD", "scope", "dryrun"])
-            await c.read()
-            await c.send(["ILOCK", "scope"])
-            await c.read()
-
-            await c.send(["ILOCKED"])
-            resp = await c.read()
-            assert isinstance(resp, list)
-            assert len(resp) == 1
-            assert "scope" in resp[0]
-
-            await c.send(["IUNLOCK", "scope"])
-            await c.read()
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iwrite_and_iread(self, server):
-        """Write a resource value then read it back."""
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-            await c.send(["ILOCK", "vsg"])
-            await c.read()
-            await c.send(["IINIT", "vsg"])
-            await c.read()
-
-            # DryRun resources: CH1, CH2, VOUT, FREQ
-            await c.send(["IWRITE", "vsg:VOUT", "3.3"])
-            assert await c.read() == "OK"
-
-            await c.send(["IREAD", "vsg:VOUT"])
-            assert await c.read() == "3.3"
-
-            await c.send(["IUNLOCK", "vsg"])
-            await c.read()
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
     async def test_iraw_passthrough(self, server):
         c = await Client.connect(server.test_port)
         try:
-            await c.send(["IADD", "vsg", "dryrun"])
+            await c.send(["BTAKE"])
             await c.read()
-            await c.send(["ILOCK", "vsg"])
-            await c.read()
-            await c.send(["IINIT", "vsg"])
-            await c.read()
+            await self._ok(c, "IADD", "vsg", "dryrun")
 
-            # DryRun's passthrough: queries return "SIMULATED: <cmd>"
             await c.send(["IRAW", "vsg", "*IDN?"])
-            resp = await c.read()
-            assert resp is not None
-
-            await c.send(["IUNLOCK", "vsg"])
-            await c.read()
+            assert await c.read() == "DRYRUN_ECHO: *IDN?"
         finally:
             await c.close()
 
@@ -719,83 +643,25 @@ class TestInstrumentLifecycle:
     async def test_ireadmulti(self, server):
         c = await Client.connect(server.test_port)
         try:
-            await c.send(["IADD", "vsg", "dryrun"])
+            await c.send(["BTAKE"])
             await c.read()
-            await c.send(["ILOCK", "vsg"])
-            await c.read()
-            await c.send(["IINIT", "vsg"])
-            await c.read()
+            await self._ok(c, "IADD", "vsg", "dryrun")
 
             await c.send(["IMREAD", "vsg:VOUT", "vsg:FREQ"])
-            resp = await c.read()
-            assert isinstance(resp, list)
-            assert len(resp) == 2
-
-            await c.send(["IUNLOCK", "vsg"])
-            await c.read()
+            assert await c.read() == ["0.0", "0.0"]
         finally:
             await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iread_without_lock_errors(self, server):
-        """Reading without holding the lock should fail."""
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            await c.send(["IREAD", "vsg:VOUT"])
-            resp = await c.read()
-            assert "ERR" in resp or "IDLE" in resp
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iwrite_without_lock_errors(self, server):
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            await c.send(["IWRITE", "vsg:VOUT", "1.0"])
-            resp = await c.read()
-            assert "ERR" in resp or "IDLE" in resp
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iread_other_client_locked_errors(self, server):
-        """Client B cannot read a resource locked by client A."""
-        a = await Client.connect(server.test_port)
-        b = await Client.connect(server.test_port)
-        try:
-            await a.send(["IADD", "vsg", "dryrun"])
-            await a.read()
-            await a.send(["ILOCK", "vsg"])
-            await a.read()
-            await a.send(["IINIT", "vsg"])
-            await a.read()
-
-            await b.send(["IREAD", "vsg:VOUT"])
-            resp = await b.read()
-            assert "ERR" in resp or "LOCKED" in resp
-
-            await a.send(["IUNLOCK", "vsg"])
-            await a.read()
-        finally:
-            await a.close()
-            await b.close()
 
     @pytest.mark.asyncio
     async def test_iadd_duplicate_errors(self, server):
         c = await Client.connect(server.test_port)
         try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            assert await c.read() == "OK"
+            await c.send(["BTAKE"])
+            await c.read()
+            await self._ok(c, "IADD", "vsg", "dryrun")
 
             await c.send(["IADD", "vsg", "dryrun"])
-            resp = await c.read()
-            assert "ERR" in resp
+            assert (await c.read()).startswith("ERR_DRIVER")
         finally:
             await c.close()
 
@@ -803,37 +669,10 @@ class TestInstrumentLifecycle:
     async def test_iremove_nonexistent_errors(self, server):
         c = await Client.connect(server.test_port)
         try:
+            await c.send(["BTAKE"])
+            await c.read()
             await c.send(["IREMOVE", "ghost"])
-            resp = await c.read()
-            assert "ERR" in resp
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_ireset_on_idle_errors(self, server):
-        """IRESET only works on FAULT/UNRESPONSIVE state, not IDLE."""
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            # IRESET on IDLE instrument — should error
-            await c.send(["IRESET", "vsg"])
-            resp = await c.read()
-            assert "ERR" in resp or "FAULT" in resp
-        finally:
-            await c.close()
-
-    @pytest.mark.asyncio
-    async def test_iinit_without_lock_errors(self, server):
-        c = await Client.connect(server.test_port)
-        try:
-            await c.send(["IADD", "vsg", "dryrun"])
-            await c.read()
-
-            await c.send(["IINIT", "vsg"])
-            resp = await c.read()
-            assert "ERR" in resp or "IDLE" in resp
+            assert (await c.read()).startswith("ERR_DRIVER")
         finally:
             await c.close()
 
@@ -1206,8 +1045,8 @@ class TestRealWorldWorkflow:
 
     @pytest.mark.asyncio
     async def test_operator_and_observer(self, server):
-        """Operator locks instrument and writes measurements to KV.
-        Observer reads measurements from KV without needing a lock."""
+        """The operator holds the bench and writes measurements to KV.
+        The observer reads them from KV, and cannot touch the instrument."""
         operator = await Client.connect(server.test_port)
         observer = await Client.connect(server.test_port)
         try:
@@ -1217,9 +1056,9 @@ class TestRealWorldWorkflow:
             await observer.read()
 
             # Operator sets up instrument
-            await operator.send(["IADD", "dmm", "dryrun"])
+            await operator.send(["BTAKE"])
             await operator.read()
-            await operator.send(["ILOCK", "dmm"])
+            await operator.send(["IADD", "dmm", "dryrun"])
             await operator.read()
             await operator.send(["IINIT", "dmm"])
             await operator.read()
@@ -1231,7 +1070,7 @@ class TestRealWorldWorkflow:
             await operator.send(["KSET", "meas:voltage", voltage])
             await operator.read()
 
-            # Observer reads from KV (no lock needed)
+            # Observer reads from KV (open to everybody)
             await observer.send(["KGET", "meas:voltage"])
             assert await observer.read() == voltage
 
@@ -1240,42 +1079,32 @@ class TestRealWorldWorkflow:
             resp = await observer.read()
             assert "ERR" in resp or "LOCKED" in resp
 
-            await operator.send(["IUNLOCK", "dmm"])
+            await operator.send(["BRELEASE"])
             await operator.read()
         finally:
             await operator.close()
             await observer.close()
 
     @pytest.mark.asyncio
-    async def test_lock_handoff(self, server):
-        """Client A configures, unlocks. Client B locks, measures, unlocks."""
+    async def test_bench_handoff(self, server):
+        """A sets a value and releases; B takes the bench and finds every
+        instrument in its safe state, not as A left it."""
         a = await Client.connect(server.test_port)
         b = await Client.connect(server.test_port)
         try:
+            await a.send(["BTAKE"])
+            await a.read()
             await a.send(["IADD", "gen", "dryrun"])
             await a.read()
-
-            # A configures
-            await a.send(["ILOCK", "gen"])
-            await a.read()
-            await a.send(["IINIT", "gen"])
-            await a.read()
             await a.send(["IWRITE", "gen:VOUT", "5.0"])
-            await a.read()
-            await a.send(["IUNLOCK", "gen"])
-            await a.read()
+            assert await a.read() == "OK"
+            await a.send(["BRELEASE"])
+            assert await a.read() == "OK"
 
-            # B measures
-            await b.send(["ILOCK", "gen"])
-            await b.read()
-            await b.send(["IINIT", "gen"])
+            await b.send(["BTAKE"])
             await b.read()
             await b.send(["IREAD", "gen:VOUT"])
-            resp = await b.read()
-            assert resp is not None
-
-            await b.send(["IUNLOCK", "gen"])
-            await b.read()
+            assert await b.read() == "0.0"
         finally:
             await a.close()
             await b.close()
@@ -1285,6 +1114,8 @@ class TestRealWorldWorkflow:
         """Add and operate on multiple instruments simultaneously."""
         c = await Client.connect(server.test_port)
         try:
+            await c.send(["BTAKE"])
+            await c.read()
             await c.send(["IADD", "gen", "dryrun"])
             await c.read()
             await c.send(["IADD", "scope", "dryrun"])
@@ -1295,10 +1126,7 @@ class TestRealWorldWorkflow:
             assert "gen" in resp
             assert "scope" in resp
 
-            # Lock and init both
             for name in ["gen", "scope"]:
-                await c.send(["ILOCK", name])
-                await c.read()
                 await c.send(["IINIT", name])
                 await c.read()
 
@@ -1310,10 +1138,8 @@ class TestRealWorldWorkflow:
             assert v1 is not None
             assert v2 is not None
 
-            # Unlock both
-            for name in ["gen", "scope"]:
-                await c.send(["IUNLOCK", name])
-                await c.read()
+            await c.send(["BRELEASE"])
+            assert await c.read() == "OK"
         finally:
             await c.close()
 
@@ -1326,6 +1152,8 @@ class TestRealWorldWorkflow:
             await monitor.send(["MONITOR"])
             assert await monitor.read() == "OK"
 
+            await worker.send(["BTAKE"])
+            await worker.read()
             await worker.send(["IADD", "vsg", "dryrun"])
             await worker.read()
 
@@ -1346,9 +1174,9 @@ class TestRealWorldWorkflow:
             assert await monitor.read() == "OK"
 
             # Worker does a full workflow
-            await worker.send(["IADD", "vsg", "dryrun"])
+            await worker.send(["BTAKE"])
             await worker.read()
-            await worker.send(["ILOCK", "vsg"])
+            await worker.send(["IADD", "vsg", "dryrun"])
             await worker.read()
             await worker.send(["IINIT", "vsg"])
             await worker.read()
@@ -1356,7 +1184,7 @@ class TestRealWorldWorkflow:
             await worker.read()
             await worker.send(["KSET", "result", "pass"])
             await worker.read()
-            await worker.send(["IUNLOCK", "vsg"])
+            await worker.send(["BRELEASE"])
             await worker.read()
 
             # Collect monitor output
@@ -1370,11 +1198,11 @@ class TestRealWorldWorkflow:
             text = collected.decode("utf-8", errors="replace")
             # Monitor should have seen all commands
             assert '"IADD"' in text
-            assert '"ILOCK"' in text
+            assert '"BTAKE"' in text
             assert '"IINIT"' in text
             assert '"IREAD"' in text
             assert '"KSET"' in text
-            assert '"IUNLOCK"' in text
+            assert '"BRELEASE"' in text
         finally:
             await monitor.close()
             await worker.close()
@@ -1427,6 +1255,8 @@ class TestEventIntegration:
             resp = await subscriber.read()
             assert resp[0] == "subscribe"
 
+            await sender.send(["BTAKE"])
+            await sender.read()
             await sender.send(["IADD", "dmm", "dryrun"])
             assert await sender.read() == "OK"
 
@@ -1441,33 +1271,55 @@ class TestEventIntegration:
             await sender.close()
 
     @pytest.mark.asyncio
-    async def test_subscribe_lock_events(self, server):
-        """Subscriber receives lock acquired event."""
+    async def test_subscribe_bench_events(self, server):
+        """An observer is told when the bench is taken and when it is lost."""
         subscriber = await Client.connect(server.test_port)
         operator = await Client.connect(server.test_port)
         try:
-            await subscriber.send(["SUBSCRIBE", "lock"])
+            await subscriber.send(["SUBSCRIBE", "bench"])
             resp = await subscriber.read()
             assert resp[0] == "subscribe"
 
-            await operator.send(["IADD", "gen", "dryrun"])
-            assert await operator.read() == "OK"
-
-            await operator.send(["ILOCK", "gen"])
-            assert await operator.read() == "OK"
-
-            raw = await subscriber.read_raw(timeout=2.0)
-            assert len(raw) > 0, "subscriber received no data after ILOCK"
-            text = raw.decode("utf-8", errors="replace")
-            assert "lock" in text
-            assert "acquired" in text
-            assert "gen" in text
-
-            await operator.send(["IUNLOCK", "gen"])
+            await operator.send(["CLIENT", "NAME", "console"])
             await operator.read()
+            await operator.send(["BTAKE"])
+            await operator.read()
+
+            event = await subscriber.read(timeout=2.0)
+            assert event[:2] == ["event", "bench"]
+            payload = json.loads(event[2])
+            assert payload["type"] == "taken"
+            assert payload["session_id"] == 2
+            assert payload["name"] == "console"
+
+            await operator.send(["BRELEASE"])
+            assert await operator.read() == "OK"
+
+            payload = json.loads((await subscriber.read(timeout=2.0))[2])
+            assert payload["type"] == "lost"
+            assert payload["cause"] == "released"
+            assert payload["not_safe"] == []
         finally:
             await subscriber.close()
             await operator.close()
+
+    @pytest.mark.asyncio
+    async def test_bench_lost_event_when_the_controller_drops(self, server):
+        subscriber = await Client.connect(server.test_port)
+        operator = await Client.connect(server.test_port)
+        try:
+            await operator.send(["BTAKE"])
+            await operator.read()
+            await subscriber.send(["SUBSCRIBE", "bench"])
+            await subscriber.read()
+
+            await operator.close()
+
+            payload = json.loads((await subscriber.read(timeout=2.0))[2])
+            assert payload["type"] == "lost"
+            assert payload["cause"] == "connection closed"
+        finally:
+            await subscriber.close()
 
     @pytest.mark.asyncio
     async def test_subscribe_session_disconnect_event(self, server):
@@ -1764,10 +1616,10 @@ class TestMEAS:
     """End-to-end tests for the MEAS type."""
 
     async def _setup_instrument(self, client, name="sim"):
-        """Add, lock, and init a dryrun instrument."""
+        """Take the bench and add a dryrun instrument."""
+        await client.send(["BTAKE"])
+        await client.read()
         await client.send(["IADD", name, "dryrun"])
-        assert await client.read() == "OK"
-        await client.send(["ILOCK", name])
         assert await client.read() == "OK"
         await client.send(["IINIT", name])
         assert await client.read() == "OK"
@@ -1917,8 +1769,8 @@ class TestMEAS:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_meas_stale_on_unlock(self, server):
-        """IUNLOCK marks MEAS as STALE, preserving last value."""
+    async def test_meas_stale_on_release(self, server):
+        """BRELEASE marks MEAS as STALE, preserving last value."""
         c = await Client.connect(server.test_port)
         try:
             await self._setup_instrument(c)
@@ -1927,8 +1779,8 @@ class TestMEAS:
             await c.send(["IREAD", "sim", "VOUT", "MEAS"])
             value = await c.read()
 
-            # Unlock → MEAS becomes STALE
-            await c.send(["IUNLOCK", "sim"])
+            # Release → MEAS becomes STALE
+            await c.send(["BRELEASE"])
             assert await c.read() == "OK"
 
             # MGET returns STALE with last value
@@ -1942,8 +1794,8 @@ class TestMEAS:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_meas_stale_on_unlock_all(self, server):
-        """IUNLOCK ALL marks all MEAS as STALE."""
+    async def test_meas_stale_on_release_every_instrument(self, server):
+        """BRELEASE marks the MEAS of every instrument as STALE."""
         c = await Client.connect(server.test_port)
         try:
             await self._setup_instrument(c, "sim1")
@@ -1954,7 +1806,7 @@ class TestMEAS:
             await c.send(["IREAD", "sim2", "VOUT", "MEAS"])
             await c.read()
 
-            await c.send(["IUNLOCK", "ALL"])
+            await c.send(["BRELEASE"])
             assert await c.read() == "OK"
 
             import json
@@ -1998,8 +1850,8 @@ class TestMEAS:
             await b.close()
 
     @pytest.mark.asyncio
-    async def test_meas_overwrite_after_relock(self, server):
-        """New owner can overwrite STALE MEAS with fresh reads."""
+    async def test_meas_overwrite_by_the_next_controller(self, server):
+        """The next controller overwrites STALE MEAS with fresh reads."""
         a = await Client.connect(server.test_port)
         b = await Client.connect(server.test_port)
         try:
@@ -2008,15 +1860,12 @@ class TestMEAS:
             await a.send(["IREAD", "sim", "VOUT", "MEAS"])
             await a.read()
 
-            # Unlock
-            await a.send(["IUNLOCK", "sim"])
-            await a.read()
+            await a.send(["BRELEASE"])
+            assert await a.read() == "OK"
 
-            # B locks and reads with MEAS
-            await b.send(["ILOCK", "sim"])
-            assert await b.read() == "OK"
-            await b.send(["IINIT", "sim"])
-            assert await b.read() == "OK"
+            # B takes the bench and reads with MEAS
+            await b.send(["BTAKE"])
+            await b.read()
             await b.send(["IREAD", "sim", "VOUT", "MEAS"])
             new_value = await b.read()
 
@@ -2085,8 +1934,8 @@ class TestMEAS:
             await monitor.close()
 
     @pytest.mark.asyncio
-    async def test_meas_stale_event_on_unlock(self, server):
-        """IUNLOCK publishes STALE events on __event:meas."""
+    async def test_meas_stale_event_on_release(self, server):
+        """BRELEASE publishes STALE events on __event:meas."""
         owner = await Client.connect(server.test_port)
         monitor = await Client.connect(server.test_port)
         try:
@@ -2099,8 +1948,8 @@ class TestMEAS:
             await monitor.send(["SUBSCRIBE", "meas"])
             await monitor.read()  # subscribe confirmation
 
-            # Unlock → STALE event
-            await owner.send(["IUNLOCK", "sim"])
+            # Release → STALE event
+            await owner.send(["BRELEASE"])
             await owner.read()
 
             event = await monitor.read(timeout=2.0)
@@ -2155,26 +2004,24 @@ class TestMEAS:
             await c.close()
 
     @pytest.mark.asyncio
-    async def test_lock_event_on_unlock(self, server):
-        """IUNLOCK now publishes lock release event (gap fix)."""
+    async def test_bench_event_on_release(self, server):
+        """BRELEASE publishes the loss of the bench."""
         owner = await Client.connect(server.test_port)
         monitor = await Client.connect(server.test_port)
         try:
             await self._setup_instrument(owner)
 
-            # Subscribe to lock events
-            await monitor.send(["SUBSCRIBE", "lock"])
+            await monitor.send(["SUBSCRIBE", "bench"])
             await monitor.read()
 
-            await owner.send(["IUNLOCK", "sim"])
+            await owner.send(["BRELEASE"])
             await owner.read()
 
             event = await monitor.read(timeout=2.0)
             assert isinstance(event, list)
-            import json
             payload = json.loads(event[2])
-            assert payload["type"] == "released"
-            assert payload["instrument"] == "sim"
+            assert payload["type"] == "lost"
+            assert payload["cause"] == "released"
         finally:
             await owner.close()
             await monitor.close()
@@ -2194,11 +2041,11 @@ class TestControlAndObservationChannels:
 
     async def _bench(self, control):
         import time as _time
+        await control.send(["BTAKE"])
+        await control.read()
         for name in ("pm", "sg", "sa"):
-            for words in (["IADD", name, "dryrun"], ["ILOCK", name],
-                          ["IINIT", name]):
-                await control.send(words)
-                assert await control.read() == "OK"
+            await control.send(["IADD", name, "dryrun"])
+            assert await control.read() == "OK"
         registry = get_registry()
         pm, sg, sa = (registry.get(n) for n in ("pm", "sg", "sa"))
         sg.driver.SAFE_STATE_CRITICAL = True
@@ -2251,9 +2098,14 @@ class TestControlAndObservationChannels:
             assert event["safe_state"] == "ok"
             assert all(v == "0.0" for v in sg.driver._state.values())
 
-            # A passive read from a third connection does not wait either
+            # A passive read from a third connection does not wait either,
+            # and the state of the bench tells the same story
             await dashboard.send(["MGET", "pm", "VOUT"])
             assert "41.2" in str(await dashboard.read(timeout=0.3))
+            await dashboard.send(["BINFO"])
+            doc = json.loads(await dashboard.read(timeout=0.3))
+            assert doc["trip"]["cause"] == "41.2 > MAX 40"
+            assert doc["owner"]["session"] == 1
 
             # The long command ends normally...
             assert await control.read(timeout=2.0) == "1.0"
@@ -2290,7 +2142,7 @@ class TestControlAndObservationChannels:
             await control.close()
 
     @pytest.mark.asyncio
-    async def test_latch_goes_with_the_connection(self, server):
+    async def test_latch_and_guards_go_with_the_bench(self, server):
         from testcore.watch import get_watch_manager
         control = await Client.connect(server.test_port)
         pm, _, _ = await self._bench(control)

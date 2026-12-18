@@ -6,7 +6,7 @@
 
 A transport that waits forever freezes the driver thread (and the whole server when the call is
 made from the event loop). When the instrument does not answer, the transport raises
-TransportTimeout; the registry turns it into UNRESPONSIVE, like its own watchdog.
+TransportTimeout; the registry turns it into FAULT, like its own watchdog.
 """
 
 import socket
@@ -18,7 +18,7 @@ import types
 import pytest
 
 from testcore.base_driver import DriverError, TransportTimeout
-from testcore.commands import handle_lock, handle_instrument_init, handle_read
+from testcore.commands import handle_bench_take, handle_read
 from testcore.instruments import get_registry, InstrumentState
 from testcore.transport import SocketTransport, SerialTransport, VisaTransport, Transport
 
@@ -116,7 +116,7 @@ class TestSocketTransport:
 
     def test_connection_closed_is_an_error_not_an_empty_answer(self, instrument):
         """A connection error (OSError), not a DriverError: the registry turns it into FAULT,
-        which is what leads to IRESET and a reconnection."""
+        which is what leads to IRECONNECT."""
         t = SocketTransport("127.0.0.1", instrument(answers=0, then="close").port, timeout=1.0)
         t0 = time.monotonic()
         with pytest.raises(OSError) as exc:
@@ -306,24 +306,12 @@ class TestTransportBase:
 
 class TestRegistryMapsTransportTimeout:
 
-    @pytest.fixture(autouse=True)
-    def reset(self):
-        registry = get_registry()
-        for name in list(registry._instruments.keys()):
-            try:
-                registry.remove(name)
-            except Exception:
-                pass
-        registry._instruments.clear()
-        registry._driver_modules.clear()
-
     @pytest.mark.asyncio
-    async def test_transport_timeout_makes_the_instrument_unresponsive(self):
-        """Same outcome as the server watchdog: UNRESPONSIVE, not FAULT and not READY."""
+    async def test_transport_timeout_puts_the_instrument_in_fault(self):
+        """Same outcome as the server watchdog: FAULT, with the reason."""
         ctx = {"session_id": 1}
         get_registry().add("sim", "dryrun")
-        await handle_lock(["sim"], ctx)
-        await handle_instrument_init(["sim"], ctx)
+        await handle_bench_take([], ctx)
         inst = get_registry().get("sim")
 
         def silent(resource):
@@ -331,4 +319,7 @@ class TestRegistryMapsTransportTimeout:
         inst.driver.read = silent
         r = await handle_read(["sim", "VOUT"], ctx)
         assert r.startswith(b"-DRIVER") and b"timeout" in r
-        assert inst.state == InstrumentState.UNRESPONSIVE
+        assert inst.state == InstrumentState.FAULT
+        assert "no answer" in inst.fault_reason
+        r = await handle_read(["sim", "VOUT"], ctx)
+        assert r.startswith(b"-FAULT") and b"IRECONNECT" in r

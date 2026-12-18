@@ -16,7 +16,7 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock
 
 from testcore.base_driver import DriverError
-from testcore.commands import dispatcher
+from testcore.commands import dispatcher, release_bench
 from testcore.events import get_event_bus
 from testcore.instruments import get_registry, InstrumentState
 from testcore.journal import get_journal
@@ -33,31 +33,11 @@ SETTLE = 0.35
 
 @pytest.fixture(autouse=True)
 def reset_all():
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
-
-    store = get_store()
-    store._data.clear()
-    store._meas.clear()
-
-    wm = get_watch_manager()
-    wm.stop_all()
-    wm._watches.clear()
-    wm._trips.clear()
-
     bus = get_event_bus()
     bus._subscriptions.clear()
 
     get_journal().clear()
     dispatcher._dispatch_lock = None
-    yield
-    wm.stop_all()
 
 
 async def cmd(*words, ctx=S1) -> bytes:
@@ -65,11 +45,11 @@ async def cmd(*words, ctx=S1) -> bytes:
     return await dispatcher.dispatch(list(words), dict(ctx))
 
 
-async def ready(name, ctx=S1, source=False):
-    """IADD + ILOCK + IINIT. source=True marks the instrument as a source."""
-    assert (await cmd("IADD", name, DRYRUN, ctx=ctx)) == b"+OK\r\n"
-    assert (await cmd("ILOCK", name, ctx=ctx)) == b"+OK\r\n"
-    assert (await cmd("IINIT", name, ctx=ctx)) == b"+OK\r\n"
+async def ready(name, source=False):
+    """Session 1 holds the bench and adds the instrument to it.
+    source=True marks the instrument as a source."""
+    assert (await cmd("BTAKE")).startswith(b"$")
+    assert (await cmd("IADD", name, DRYRUN)) == b"+OK\r\n"
     inst = get_registry().get(name)
     if source:
         inst.driver.SAFE_STATE_CRITICAL = True
@@ -151,13 +131,6 @@ class TestActionValidation:
         assert r.startswith(b"-") and b"nope" in r
 
     @pytest.mark.asyncio
-    async def test_action_on_instrument_of_another_session(self):
-        await ready("pm")
-        await ready("sg", ctx=S2)
-        r = await cmd("IWATCH", "pm", "VOUT", "100", "MAX=10", "DO", "ISAFE sg")
-        assert r.startswith(b"-LOCKED")
-
-    @pytest.mark.asyncio
     async def test_action_with_wrong_arguments(self):
         await ready("pm")
         await ready("sg")
@@ -196,7 +169,7 @@ class TestReflex:
         assert switched_off(sg)
         # The instrument that was read and the analysis instruments are left alone
         assert pm.driver._state["VOUT"] == "41.2"
-        assert pm.state == InstrumentState.READY
+        assert pm.state == InstrumentState.OK
         assert sa.driver._state["FREQ"] == "2.4e9"
 
     @pytest.mark.asyncio
@@ -263,7 +236,7 @@ class TestReflex:
         psu.driver.write = broken_write
         await asyncio.sleep(SETTLE)
 
-        trip = get_watch_manager().trip_for(1)
+        trip = get_watch_manager().trip()
         assert "no source instrument to switch off" in trip.outcome
         assert psu.driver._state["CH1"] == "28.0"
         refusal = await cmd("IREAD", "psu", "CH1")
@@ -376,7 +349,7 @@ class TestSignalOnly:
         assert signals[0]["instrument"] == "pm"
         assert signals[0]["cause"] == "41.2 > MAX 40"
         assert sg.driver._state["CH1"] == "10.0"       # nothing switched off
-        assert get_watch_manager().trip_for(1) is None  # the bench is not blocked
+        assert get_watch_manager().trip() is None  # the bench is not blocked
         assert (await cmd("IWRITE", "sg", "CH1", "5")) == b"+OK\r\n"
 
     @pytest.mark.asyncio
@@ -409,7 +382,7 @@ class TestSignalOnly:
 
         signals = self._signals(listener)
         assert len(signals) == 1 and "read failed" in signals[0]["cause"]
-        assert get_watch_manager().trip_for(1) is None
+        assert get_watch_manager().trip() is None
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +405,7 @@ class TestBlindGuard:
         await asyncio.sleep(SETTLE)
 
         assert switched_off(sg)
-        trip = get_watch_manager().trip_for(1)
+        trip = get_watch_manager().trip()
         assert trip is not None and "read failed" in trip.cause
 
     @pytest.mark.asyncio
@@ -446,7 +419,7 @@ class TestBlindGuard:
         await asyncio.sleep(SETTLE)
 
         assert switched_off(sg)
-        assert "not a number" in get_watch_manager().trip_for(1).cause
+        assert "not a number" in get_watch_manager().trip().cause
 
     @pytest.mark.asyncio
     async def test_unexpected_driver_exception_trips_and_the_task_survives(self):
@@ -466,7 +439,7 @@ class TestBlindGuard:
         assert not entry.task.done()
 
     @pytest.mark.asyncio
-    async def test_instrument_no_longer_ready_trips(self):
+    async def test_instrument_in_fault_trips(self):
         pm = await ready("pm")
         sg = await ready("sg", source=True)
         sg.driver._state["CH1"] = "5.0"
@@ -476,7 +449,7 @@ class TestBlindGuard:
         await asyncio.sleep(0.15)
         assert not switched_off(sg)
 
-        pm.state = InstrumentState.UNRESPONSIVE       # e.g. a command timed out
+        get_registry()._fault(pm, "no answer")        # e.g. a command timed out
         await asyncio.sleep(SETTLE)
 
         assert switched_off(sg)
@@ -497,9 +470,9 @@ class TestBlindGuard:
         await cmd("IWATCH", "pm", "VOUT", "100")
         await asyncio.sleep(0.25)
         assert get_store().get_meas("pm", "VOUT").status == "ERROR"
-        assert get_watch_manager().trip_for(1) is None      # no threshold, no trip
+        assert get_watch_manager().trip() is None      # no threshold, no trip
 
-        pm.state = InstrumentState.READY               # an unexpected error may set FAULT
+        pm.state = InstrumentState.OK               # an unexpected error may set FAULT
         state["broken"] = False
         await asyncio.sleep(0.25)
 
@@ -546,13 +519,8 @@ class TestLatch:
         assert not (await cmd("IWATCHES")).startswith(b"-")
         assert (await cmd("ISAFE", "sg")) == b"+OK\r\n"
         assert (await cmd("BSAFE")) == b"+OK\r\n"
-        assert (await cmd("IUNLOCK", "sg")) == b"+OK\r\n"
-
-    @pytest.mark.asyncio
-    async def test_another_session_is_not_latched(self):
-        await self._tripped()
-        await ready("other", ctx=S2)
-        assert not (await cmd("IREAD", "other", "CH1", ctx=S2)).startswith(b"-")
+        assert (await cmd("IRECONNECT", "sg")) == b"+OK\r\n"
+        assert (await cmd("BRELEASE")) == b"+OK\r\n"
 
     @pytest.mark.asyncio
     async def test_bclear_reopens_the_commands(self):
@@ -560,7 +528,7 @@ class TestLatch:
         pm.driver._state["VOUT"] = "10.0"              # back in range
         assert (await cmd("BCLEAR")) == b"+OK\r\n"
         assert (await cmd("IWRITE", "sg", "CH1", "5")) == b"+OK\r\n"
-        assert get_watch_manager().trip_for(1) is None
+        assert get_watch_manager().trip() is None
 
     @pytest.mark.asyncio
     async def test_bclear_rearms_the_guard(self):
@@ -596,7 +564,7 @@ class TestLatch:
         await asyncio.sleep(SETTLE)
 
         assert switched_off(psu)
-        assert len(get_watch_manager()._trips[1]) == 2
+        assert len(get_watch_manager()._trips) == 2
 
     @pytest.mark.asyncio
     async def test_tripped_guard_is_shown_by_iwatches(self):
@@ -608,10 +576,11 @@ class TestLatch:
         assert b"TRIPPED" not in (await cmd("IWATCHES"))
 
     @pytest.mark.asyncio
-    async def test_latch_is_dropped_with_the_session(self):
+    async def test_latch_is_dropped_with_the_bench(self):
+        """Nobody is left to confirm: the next controller starts clean."""
         await self._tripped()
-        get_watch_manager().forget_session(1)
-        assert get_watch_manager().trip_for(1) is None
+        await release_bench("connection closed")
+        assert get_watch_manager().trip() is None
 
     @pytest.mark.asyncio
     async def test_meas_keeps_the_value_that_tripped(self):
@@ -627,19 +596,20 @@ class TestLatch:
 class TestSafeCommands:
 
     @pytest.mark.asyncio
-    async def test_isafe_requires_the_lock(self):
+    async def test_isafe_requires_the_bench(self):
         sg = await ready("sg", source=True)
         sg.driver._state["CH1"] = "5.0"
         assert (await cmd("ISAFE", "sg", ctx=S2)).startswith(b"-LOCKED")
         assert sg.driver._state["CH1"] == "5.0"
 
     @pytest.mark.asyncio
-    async def test_isafe_keeps_lock_and_state(self):
+    async def test_isafe_keeps_bench_and_state(self):
         sg = await ready("sg", source=True)
         sg.driver._state["CH1"] = "5.0"
         assert (await cmd("ISAFE", "sg")) == b"+OK\r\n"
         assert switched_off(sg)
-        assert sg.lock_owner == 1 and sg.state == InstrumentState.READY
+        assert get_registry().bench.owner == 1
+        assert sg.state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_isafe_failure_is_reported(self):
@@ -675,18 +645,16 @@ class TestSafeCommands:
         assert order == ["read done", "safe"]
 
     @pytest.mark.asyncio
-    async def test_bsafe_switches_off_only_the_sources_of_the_session(self):
+    async def test_bsafe_switches_off_only_the_sources(self):
         sg = await ready("sg", source=True)
         sa = await ready("sa")
-        theirs = await ready("theirs", ctx=S2, source=True)
-        for inst in (sg, sa, theirs):
+        for inst in (sg, sa):
             inst.driver._state["CH1"] = "5.0"
 
         assert (await cmd("BSAFE")) == b"+OK\r\n"
 
         assert switched_off(sg)
         assert sa.driver._state["CH1"] == "5.0"
-        assert theirs.driver._state["CH1"] == "5.0"
 
     @pytest.mark.asyncio
     async def test_bsafe_with_no_source_says_so(self):
@@ -803,7 +771,7 @@ class TestPassiveReadsDoNotQueue:
 
     async def _long_command(self, duration=0.6):
         sa = await ready("sa")
-        await ready("pm", ctx=S2)
+        await ready("pm")
 
         def slow_sweep(resource):
             time.sleep(duration)
@@ -818,8 +786,9 @@ class TestPassiveReadsDoNotQueue:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("words", [
         ("PING",), ("MGET", "psu", "IOUT"), ("MGETALL",), ("KGET", "run"),
-        ("KGETALL",), ("ILIST",), ("IWATCHES",), ("ILOCKED",), ("JOURNAL",),
-    ])
+        ("KGETALL",), ("ILIST",), ("IWATCHES",), ("BINFO",), ("JOURNAL",),
+        ("IRESOURCES", "sa"),
+    ], ids=lambda w: " ".join(w))
     async def test_answered_while_the_sweep_is_running(self, words):
         sweep = await self._long_command()
 
@@ -836,7 +805,7 @@ class TestPassiveReadsDoNotQueue:
     async def test_instrument_commands_still_go_one_at_a_time(self):
         sweep = await self._long_command()
 
-        r = await cmd("IREAD", "pm", "CH1", ctx=S2)
+        r = await cmd("IREAD", "pm", "CH1")
 
         assert not r.startswith(b"-")
         assert sweep.done()                            # it waited its turn

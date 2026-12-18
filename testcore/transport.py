@@ -181,7 +181,7 @@ class SocketTransport(Transport):
         if not data:
             # Not a DriverError: a lost connection must put the instrument in
             # FAULT (the registry does that for unexpected exceptions), so that
-            # IRESET reconnects it
+            # IRECONNECT opens it again
             raise ConnectionError(
                 f"connection closed by the instrument, no response to '{command}'")
         return data.decode().strip()

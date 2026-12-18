@@ -35,6 +35,7 @@ Examples:
   python -m testcore --bind 0.0.0.0 --port 6399  # Listen on all interfaces
   python -m testcore --loglevel debug          # Enable debug logging
   python -m testcore --bench bench.cfg         # Load instruments at startup
+  python -m testcore --journal-file run.log    # Write the journal to a file too
 """
     )
 
@@ -73,6 +74,14 @@ Examples:
     )
 
     parser.add_argument(
+        '--journal-file',
+        metavar='FILE',
+        default=None,
+        help='Append every journal line to this file as well; it is kept '
+             'under 5 MB, with one previous file as FILE.1 (default: no file)'
+    )
+
+    parser.add_argument(
         '--bench',
         metavar='FILE',
         default=None,
@@ -106,8 +115,15 @@ def main():
 
     # Initialize journal with configured size
     from .journal import get_journal
-    get_journal(maxlen=args.journal_size)
+    journal = get_journal(maxlen=args.journal_size)
     logger.info(f"Journal size: {args.journal_size}")
+    if args.journal_file:
+        # Asked for and not available: do not start without the witness
+        try:
+            journal.open_file(args.journal_file)
+        except OSError as e:
+            sys.exit(f"cannot open the journal file {args.journal_file}: {e}")
+        logger.info(f"Journal file: {args.journal_file}")
 
     try:
         asyncio.run(run_server(args.bind, args.port, args.max_clients,

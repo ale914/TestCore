@@ -2,14 +2,15 @@
 # Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
 # See LICENSE file for details.
 
-"""Tests for Instrument registry and single-axis state machine (spec §6.3, §7.3)."""
+"""Tests for the instrument registry: the bench, the two states, driver calls."""
+
+import time
 
 import pytest
 from testcore.instruments import (
-    InstrumentRegistry, InstrumentState,
-    IdleError, NotInitError, LockedError, FaultError
+    InstrumentRegistry, InstrumentState, LockedError, FaultError
 )
-from testcore.base_driver import DriverError
+from testcore.base_driver import DriverError, TransportTimeout
 
 # Bundled driver short name
 DRYRUN_PATH = "dryrun"
@@ -24,18 +25,44 @@ def registry():
     return InstrumentRegistry()
 
 
+def _source(inst):
+    """Make a dry-run instrument count as a source (it powers the bench)."""
+    inst.driver.SAFE_STATE_CRITICAL = True
+    return inst
+
+
+def _break_safe_state(inst):
+    def boom():
+        raise DriverError("output stage stuck")
+    inst.driver.safe_state = boom
+
+
 class TestInstrumentAdd:
-    """Tests for INSTRUMENT.ADD (thin init). State → IDLE."""
+    """IADD: the instrument is connected, described and OK."""
 
     def test_add_basic(self, registry):
         inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
         assert inst.name == "vsg"
-        assert inst.state == InstrumentState.IDLE
-        assert inst.lock_owner is None
+        assert inst.state == InstrumentState.OK
+        assert inst.fault_reason == ""
 
-    def test_add_default_config(self, registry):
-        inst = registry.add("dev1", DRYRUN_PATH)
-        assert inst.state == InstrumentState.IDLE
+    def test_add_reads_the_resources(self, registry):
+        """What IRESOURCES answers is read here, once."""
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
+        assert inst.resources == ["FREQ", "POWER"]
+
+    def test_add_sends_nothing_nobody_asked_for(self, registry):
+        """No identity query behind the back of the controller: an instrument
+        that is off must not make IADD wait for a timeout."""
+        cls = registry._load_driver_module(DRYRUN_PATH).driver_class
+
+        def forbidden(self):
+            raise AssertionError("IADD asked the instrument who it is")
+        original, cls.info = cls.info, forbidden
+        try:
+            registry.add("vsg", DRYRUN_PATH)
+        finally:
+            cls.info = original
 
     def test_add_duplicate_name_error(self, registry):
         registry.add("vsg", DRYRUN_PATH)
@@ -53,143 +80,307 @@ class TestInstrumentAdd:
 
 
 class TestInstrumentRemove:
-    """Tests for INSTRUMENT.REMOVE (from any state)."""
+    """IREMOVE: safe state, disconnect, off the bench."""
 
-    def test_remove_basic(self, registry):
+    @pytest.mark.asyncio
+    async def test_remove_basic(self, registry):
         registry.add("vsg", DRYRUN_PATH)
-        registry.remove("vsg")
+        await registry.remove("vsg")
         assert registry.list_instruments() == []
 
-    def test_remove_calls_safe_state_and_disconnect(self, registry):
-        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-        inst.driver.init()
-        inst.driver.write("FREQ", "900e6")
-        registry.remove("vsg")
-        with pytest.raises(DriverError, match="not found"):
-            registry.get("vsg")
-
-    def test_remove_nonexistent_error(self, registry):
-        with pytest.raises(DriverError, match="not found"):
-            registry.remove("missing")
-
-
-class TestLock:
-    """Tests for LOCK (IDLE → LOCKED)."""
-
-    def test_lock_basic(self, registry):
-        registry.add("vsg", DRYRUN_PATH)
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        assert inst.state == InstrumentState.LOCKED
-        assert inst.lock_owner == SESSION_1
-
-    def test_lock_already_locked_by_other(self, registry):
-        registry.add("vsg", DRYRUN_PATH)
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(LockedError, match="owned by session 1"):
-            registry.lock("vsg", SESSION_2)
-
-    def test_lock_idempotent_same_session(self, registry):
-        registry.add("vsg", DRYRUN_PATH)
-        registry.lock("vsg", SESSION_1)
-        registry.lock("vsg", SESSION_1)  # no error
-        assert registry.get("vsg").lock_owner == SESSION_1
-
-    def test_lock_nonexistent_error(self, registry):
-        with pytest.raises(DriverError, match="not found"):
-            registry.lock("missing", SESSION_1)
-
-
-class TestUnlock:
-    """Tests for UNLOCK (any owned state → IDLE, safe_state called)."""
-
-    def test_unlock_basic(self, registry):
-        registry.add("vsg", DRYRUN_PATH)
-        registry.lock("vsg", SESSION_1)
-        registry.unlock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        assert inst.state == InstrumentState.IDLE
-        assert inst.lock_owner is None
+    @pytest.mark.asyncio
+    async def test_remove_makes_safe_first(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH)
+        calls = []
+        inst.driver.safe_state = lambda: calls.append("safe")
+        inst.driver.disconnect = lambda: calls.append("disconnect")
+        await registry.remove("vsg")
+        assert calls == ["safe", "disconnect"]
 
     @pytest.mark.asyncio
-    async def test_unlock_from_ready(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
-
-        registry.unlock("vsg", SESSION_1)
-        assert registry.get("vsg").state == InstrumentState.IDLE
+    async def test_remove_with_failed_safe_state_still_removes(self, registry):
+        _break_safe_state(registry.add("vsg", DRYRUN_PATH))
+        await registry.remove("vsg")
+        assert registry.list_instruments() == []
 
     @pytest.mark.asyncio
-    async def test_unlock_clears_resources(self, registry):
+    async def test_remove_nonexistent_error(self, registry):
+        with pytest.raises(DriverError, match="not found"):
+            await registry.remove("missing")
+
+
+class TestBench:
+    """One thing is taken: the whole bench."""
+
+    def test_free_at_start(self, registry):
+        assert registry.bench.owner is None
+        assert registry.bench.last_loss is None
+
+    def test_take(self, registry):
+        before = time.time()
+        registry.take(SESSION_1)
+        assert registry.bench.owner == SESSION_1
+        assert registry.bench.since >= before
+
+    def test_take_twice_same_session_keeps_the_time(self, registry):
+        registry.take(SESSION_1)
+        since = registry.bench.since
+        registry.take(SESSION_1)
+        assert registry.bench.owner == SESSION_1
+        assert registry.bench.since == since
+
+    def test_take_refused_while_held(self, registry):
+        registry.take(SESSION_1)
+        with pytest.raises(LockedError, match="in use by session 1"):
+            registry.take(SESSION_2)
+        assert registry.bench.owner == SESSION_1
+
+    @pytest.mark.asyncio
+    async def test_lose_frees_the_bench(self, registry):
+        registry.take(SESSION_1)
+        assert await registry.lose_bench("released") == []
+        assert registry.bench.owner is None
+        registry.take(SESSION_2)
+
+    @pytest.mark.asyncio
+    async def test_lose_makes_every_instrument_safe(self, registry):
+        """Sources and analysis instruments alike, in the order of the bench."""
+        order = []
+        for name in ("gate", "drain", "sa"):
+            inst = registry.add(name, DRYRUN_PATH)
+            inst.driver.safe_state = lambda n=name: order.append(n)
+        _source(registry.get("gate"))
+        registry.take(SESSION_1)
+        await registry.lose_bench("released")
+        assert order == ["gate", "drain", "sa"]
+
+    @pytest.mark.asyncio
+    async def test_lose_records_cause_and_time(self, registry):
+        registry.take(SESSION_1)
+        before = time.time()
+        await registry.lose_bench("connection closed", "TCSeq")
+        loss = registry.bench.last_loss
+        assert loss["cause"] == "connection closed"
+        assert loss["session"] == SESSION_1
+        assert loss["name"] == "TCSeq"
+        assert loss["ts"] >= before
+        assert loss["not_safe"] == []
+
+    @pytest.mark.asyncio
+    async def test_failed_safe_state_does_not_keep_the_bench(self, registry):
+        """The bench is free anyway; what is not safe is written down."""
+        _break_safe_state(registry.add("psu", DRYRUN_PATH))
+        others = []
+        registry.add("sa", DRYRUN_PATH).driver.safe_state = \
+            lambda: others.append("sa")
+        registry.take(SESSION_1)
+
+        failed = await registry.lose_bench("released")
+
+        assert [name for name, _ in failed] == ["psu"]
+        assert "output stage stuck" in failed[0][1]
+        assert others == ["sa"]                    # the rest was still made safe
+        assert registry.bench.owner is None
+        assert registry.bench.last_loss["not_safe"] == ["psu"]
+        inst = registry.get("psu")
+        assert inst.state == InstrumentState.FAULT
+        assert "safe state failed" in inst.fault_reason
+
+
+class TestTwoStates:
+    """OK, or FAULT with the reason. No state to go through before reading."""
+
+    @pytest.mark.asyncio
+    async def test_read_without_init(self, registry):
         registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").resources == ["FREQ"]
+        assert await registry.read("vsg", "FREQ") == "0.0"
 
-        registry.unlock("vsg", SESSION_1)
-        assert registry.get("vsg").resources == []
+    @pytest.mark.asyncio
+    async def test_write_then_read(self, registry):
+        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        await registry.write("vsg", "FREQ", "900e6")
+        assert await registry.read("vsg", "FREQ") == "900e6"
 
-    def test_unlock_not_locked_error(self, registry):
+    @pytest.mark.asyncio
+    async def test_passthrough(self, registry):
         registry.add("vsg", DRYRUN_PATH)
-        with pytest.raises(IdleError, match="not locked"):
-            registry.unlock("vsg", SESSION_1)
+        assert "DRYRUN_ECHO" in await registry.passthrough("vsg", "*IDN?")
 
-    def test_unlock_wrong_session_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH)
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(LockedError, match="owned by session 1"):
-            registry.unlock("vsg", SESSION_2)
+    @pytest.mark.asyncio
+    async def test_error_from_the_instrument_leaves_it_ok(self, registry):
+        """An unknown resource is an answer, not a broken instrument."""
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        with pytest.raises(DriverError, match="unknown resource"):
+            await registry.read("vsg", "NONEXISTENT")
+        assert inst.state == InstrumentState.OK
+        assert inst.total_errors == 1
+
+    @pytest.mark.asyncio
+    async def test_watchdog_timeout_gives_fault(self):
+        registry = InstrumentRegistry(driver_timeout=0.05)
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        inst.driver.read = lambda resource: time.sleep(0.3)
+        with pytest.raises(DriverError, match="timeout"):
+            await registry.read("vsg", "FREQ")
+        assert inst.state == InstrumentState.FAULT
+        assert "no answer" in inst.fault_reason
+
+    @pytest.mark.asyncio
+    async def test_transport_timeout_gives_fault(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+
+        def silent(resource):
+            raise TransportTimeout("no response within 1 s")
+        inst.driver.read = silent
+        with pytest.raises(DriverError, match="timeout"):
+            await registry.read("vsg", "FREQ")
+        assert inst.state == InstrumentState.FAULT
+
+    @pytest.mark.asyncio
+    async def test_unexpected_exception_gives_fault(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+
+        def broken(resource):
+            raise OSError("connection reset by peer")
+        inst.driver.read = broken
+        with pytest.raises(DriverError, match="connection reset"):
+            await registry.read("vsg", "FREQ")
+        assert inst.state == InstrumentState.FAULT
+        assert inst.fault_reason == "connection reset by peer"
+
+    @pytest.mark.asyncio
+    async def test_fault_refuses_every_command_with_the_reason(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        registry._fault(inst, "no answer within 5 s (read)")
+        for call in (registry.read("vsg", "FREQ"),
+                     registry.write("vsg", "FREQ", "1"),
+                     registry.passthrough("vsg", "*IDN?"),
+                     registry.wait_complete("vsg"),
+                     registry.init_instrument("vsg")):
+            with pytest.raises(FaultError,
+                               match="no answer within 5 s.*IRECONNECT"):
+                await call
+
+
+class TestReconnect:
+    """IRECONNECT: the only way out of FAULT."""
+
+    @pytest.mark.asyncio
+    async def test_reconnect_from_fault(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        registry._fault(inst, "no answer")
+        await registry.reconnect("vsg")
+        assert inst.state == InstrumentState.OK
+        assert inst.fault_reason == ""
+        assert await registry.read("vsg", "FREQ") == "0.0"
+
+    @pytest.mark.asyncio
+    async def test_reconnect_closes_and_reopens(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH)
+        calls = []
+        connect, disconnect = inst.driver.connect, inst.driver.disconnect
+        inst.driver.disconnect = lambda: (calls.append("disconnect"), disconnect())
+        inst.driver.connect = lambda cfg: (calls.append("connect"), connect(cfg))
+        await registry.reconnect("vsg")
+        assert calls == ["disconnect", "connect"]
+
+    @pytest.mark.asyncio
+    async def test_reconnect_on_ok_instrument_is_allowed(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH)
+        await registry.reconnect("vsg")
+        assert inst.state == InstrumentState.OK
+
+    @pytest.mark.asyncio
+    async def test_failed_reconnect_stays_fault(self, registry):
+        inst = registry.add("vsg", DRYRUN_PATH)
+        registry._fault(inst, "no answer")
+
+        def refused(cfg):
+            raise DriverError("connection refused")
+        inst.driver.connect = refused
+        with pytest.raises(DriverError, match="reconnect failed"):
+            await registry.reconnect("vsg")
+        assert inst.state == InstrumentState.FAULT
+        assert "connection refused" in inst.fault_reason
+
+    @pytest.mark.asyncio
+    async def test_reconnect_nonexistent_error(self, registry):
+        with pytest.raises(DriverError, match="not found"):
+            await registry.reconnect("missing")
+
+
+class TestSafe:
+    """safe(): one instrument; sources(): which ones power the bench."""
+
+    @pytest.mark.asyncio
+    async def test_safe_keeps_the_state(self, registry):
+        inst = registry.add("psu", DRYRUN_PATH, config={"resources": ["VOUT"]})
+        await registry.write("psu", "VOUT", "28")
+        await registry.safe("psu")
+        assert inst.state == InstrumentState.OK
+        assert await registry.read("psu", "VOUT") == "0.0"
+
+    @pytest.mark.asyncio
+    async def test_failed_safe_is_fault(self, registry):
+        inst = registry.add("psu", DRYRUN_PATH)
+        _break_safe_state(inst)
+        with pytest.raises(FaultError, match="output stage stuck"):
+            await registry.safe("psu")
+        assert inst.state == InstrumentState.FAULT
+
+    @pytest.mark.asyncio
+    async def test_safe_is_attempted_on_a_faulted_instrument(self, registry):
+        """Losing the bench must try everything, whatever the state."""
+        inst = registry.add("psu", DRYRUN_PATH)
+        registry._fault(inst, "no answer")
+        done = []
+        inst.driver.safe_state = lambda: done.append(1)
+        await registry.safe("psu")
+        assert done == [1]
+        assert inst.state == InstrumentState.FAULT     # only IRECONNECT clears it
+
+    def test_sources_in_bench_order(self, registry):
+        _source(registry.add("rf", DRYRUN_PATH))
+        registry.add("sa", DRYRUN_PATH)
+        _source(registry.add("drain", DRYRUN_PATH))
+        assert registry.sources() == ["rf", "drain"]
+
+    @pytest.mark.asyncio
+    async def test_safe_sources_attempts_all(self, registry):
+        _break_safe_state(_source(registry.add("rf", DRYRUN_PATH)))
+        done = []
+        _source(registry.add("drain", DRYRUN_PATH)).driver.safe_state = \
+            lambda: done.append("drain")
+        registry.add("sa", DRYRUN_PATH).driver.safe_state = \
+            lambda: done.append("sa")
+        failed = await registry.safe_sources()
+        assert [name for name, _ in failed] == ["rf"]
+        assert done == ["drain"]                   # the analyzer is not touched
 
 
 class TestInstrumentInit:
-    """Tests for INSTRUMENT.INIT (LOCKED → READY)."""
+    """IINIT: a command, not a state."""
 
     @pytest.mark.asyncio
     async def test_init_basic(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-        registry.lock("vsg", SESSION_1)
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
         await registry.init_instrument("vsg")
-        inst = registry.get("vsg")
-        assert inst.state == InstrumentState.READY
+        assert inst.state == InstrumentState.OK
         assert inst.resources == ["FREQ", "POWER"]
+
+    @pytest.mark.asyncio
+    async def test_init_resets_values(self, registry):
+        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
+        await registry.write("vsg", "FREQ", "900e6")
+        await registry.init_instrument("vsg")
+        assert await registry.read("vsg", "FREQ") == "0.0"
 
     @pytest.mark.asyncio
     async def test_init_with_config_file(self, registry, tmp_path):
         config_file = tmp_path / "test.cfg"
         config_file.write_text("test config")
-
         registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-        registry.lock("vsg", SESSION_1)
         await registry.init_instrument("vsg", str(config_file))
-        assert registry.get("vsg").state == InstrumentState.READY
-
-    @pytest.mark.asyncio
-    async def test_init_on_idle_raises_idle_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(IdleError, match="not locked"):
-            await registry.init_instrument("vsg")
-
-    @pytest.mark.asyncio
-    async def test_init_on_fault_raises_fault_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        inst.state = InstrumentState.FAULT
-        with pytest.raises(FaultError, match="FAULT"):
-            await registry.init_instrument("vsg")
-
-    @pytest.mark.asyncio
-    async def test_reinit_from_ready(self, registry):
-        """INIT on READY re-initializes (same owner)."""
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
-        # Re-init should work
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
 
     @pytest.mark.asyncio
     async def test_init_nonexistent_error(self, registry):
@@ -197,166 +388,8 @@ class TestInstrumentInit:
             await registry.init_instrument("missing")
 
 
-class TestAlign:
-    """Tests for ALIGN (LOCKED → READY, no re-init)."""
-
-    @pytest.mark.asyncio
-    async def test_align_basic(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.align("vsg")
-        inst = registry.get("vsg")
-        assert inst.state == InstrumentState.READY
-        assert inst.resources == ["FREQ", "POWER"]
-
-    @pytest.mark.asyncio
-    async def test_align_refreshes_resources(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.align("vsg")
-        inst = registry.get("vsg")
-        assert "FREQ" in inst.resources
-        assert "POWER" in inst.resources
-
-    @pytest.mark.asyncio
-    async def test_align_on_idle_raises_idle_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(IdleError, match="not locked"):
-            await registry.align("vsg")
-
-    @pytest.mark.asyncio
-    async def test_align_on_ready_raises_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        with pytest.raises(DriverError, match="already READY"):
-            await registry.align("vsg")
-
-    @pytest.mark.asyncio
-    async def test_align_on_fault_raises_fault_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        inst.state = InstrumentState.FAULT
-        with pytest.raises(FaultError, match="FAULT"):
-            await registry.align("vsg")
-
-
-class TestStateMachine:
-    """Tests for state-based access control."""
-
-    @pytest.mark.asyncio
-    async def test_idle_blocks_read(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(IdleError, match="not locked"):
-            await registry.read("vsg", "FREQ")
-
-    @pytest.mark.asyncio
-    async def test_idle_blocks_write(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(IdleError, match="not locked"):
-            await registry.write("vsg", "FREQ", "900e6")
-
-    @pytest.mark.asyncio
-    async def test_idle_blocks_passthrough(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(IdleError, match="not locked"):
-            await registry.passthrough("vsg", "*IDN?")
-
-    @pytest.mark.asyncio
-    async def test_locked_blocks_read(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(NotInitError, match="requires INIT"):
-            await registry.read("vsg", "FREQ")
-
-    @pytest.mark.asyncio
-    async def test_locked_blocks_write(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(NotInitError, match="requires INIT"):
-            await registry.write("vsg", "FREQ", "900e6")
-
-    @pytest.mark.asyncio
-    async def test_locked_blocks_passthrough(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(NotInitError, match="requires INIT"):
-            await registry.passthrough("vsg", "*IDN?")
-
-    @pytest.mark.asyncio
-    async def test_ready_allows_read(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        assert await registry.read("vsg", "FREQ") == "0.0"
-
-    @pytest.mark.asyncio
-    async def test_ready_allows_write(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        await registry.write("vsg", "FREQ", "900e6")
-        assert await registry.read("vsg", "FREQ") == "900e6"
-
-    @pytest.mark.asyncio
-    async def test_ready_allows_passthrough(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        result = await registry.passthrough("vsg", "*IDN?")
-        assert "DRYRUN_ECHO" in result
-
-    @pytest.mark.asyncio
-    async def test_unknown_resource_raises_driver_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        with pytest.raises(DriverError, match="unknown resource"):
-            await registry.read("vsg", "NONEXISTENT")
-
-
-class TestInstrumentReset:
-    """Tests for INSTRUMENT.RESET (FAULT/UNRESPONSIVE → LOCKED)."""
-
-    @pytest.mark.asyncio
-    async def test_reset_from_fault(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        inst.state = InstrumentState.FAULT
-
-        await registry.reset("vsg")
-        assert inst.state == InstrumentState.LOCKED
-        assert inst.lock_owner == SESSION_1  # lock preserved
-
-    @pytest.mark.asyncio
-    async def test_reset_from_unresponsive(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        inst.state = InstrumentState.UNRESPONSIVE
-
-        await registry.reset("vsg")
-        assert inst.state == InstrumentState.LOCKED
-
-    @pytest.mark.asyncio
-    async def test_reset_from_ready_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        with pytest.raises(DriverError, match="not in FAULT"):
-            await registry.reset("vsg")
-
-    @pytest.mark.asyncio
-    async def test_reset_from_idle_error(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        with pytest.raises(DriverError, match="not in FAULT"):
-            await registry.reset("vsg")
-
-
 class TestInstrumentList:
-    """Tests for INSTRUMENT.LIST and DRIVER.LIST."""
+    """Tests for ILIST and DRIVER LIST."""
 
     def test_list_instruments_empty(self, registry):
         assert registry.list_instruments() == []
@@ -379,10 +412,7 @@ class TestInstrumentStats:
 
     @pytest.mark.asyncio
     async def test_total_calls_increments(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        inst = registry.get("vsg")
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
         assert inst.total_calls == 0
 
         await registry.read("vsg", "FREQ")
@@ -393,129 +423,16 @@ class TestInstrumentStats:
 
     @pytest.mark.asyncio
     async def test_mean_response_time(self, registry):
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        inst = registry.get("vsg")
-
+        inst = registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
         await registry.read("vsg", "FREQ")
         assert inst.mean_response_ms >= 0.0
 
-
-class TestFullLifecycle:
-    """End-to-end lifecycle tests."""
-
-    @pytest.mark.asyncio
-    async def test_add_lock_init_read_write_remove(self, registry):
-        """Full lifecycle: ADD → LOCK → INIT → READ/WRITE → REMOVE."""
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ", "POWER"]})
-
-        # IDLE - can't read
-        with pytest.raises(IdleError):
-            await registry.read("vsg", "FREQ")
-
-        # LOCK → LOCKED - still can't read
-        registry.lock("vsg", SESSION_1)
-        with pytest.raises(NotInitError):
-            await registry.read("vsg", "FREQ")
-
-        # INIT → READY
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
-
-        # READ/WRITE work
-        assert await registry.read("vsg", "FREQ") == "0.0"
-        await registry.write("vsg", "FREQ", "900e6")
-        assert await registry.read("vsg", "FREQ") == "900e6"
-
-        # REMOVE
-        registry.remove("vsg")
-        assert registry.list_instruments() == []
-
-    @pytest.mark.asyncio
-    async def test_add_lock_align_read(self, registry):
-        """Lifecycle with ALIGN: ADD → LOCK → ALIGN → READ."""
-        registry.add("pm1", DRYRUN_PATH, config={"resources": ["POWER"]})
-        registry.lock("pm1", SESSION_1)
-
-        # LOCKED
-        with pytest.raises(NotInitError):
-            await registry.read("pm1", "POWER")
-
-        # ALIGN → READY (no full init)
-        await registry.align("pm1")
-        assert registry.get("pm1").state == InstrumentState.READY
-        assert await registry.read("pm1", "POWER") == "0.0"
-
-    @pytest.mark.asyncio
-    async def test_unlock_idle_cycle(self, registry):
-        """Test UNLOCK → IDLE → LOCK → INIT cycle."""
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
-
-        # UNLOCK → IDLE
-        registry.unlock("vsg", SESSION_1)
-        assert registry.get("vsg").state == InstrumentState.IDLE
-
-        # Can't read anymore
-        with pytest.raises(IdleError):
-            await registry.read("vsg", "FREQ")
-
-        # Re-LOCK → LOCKED → INIT → READY
-        registry.lock("vsg", SESSION_2)
-        await registry.init_instrument("vsg")
-        assert registry.get("vsg").state == InstrumentState.READY
-        assert await registry.read("vsg", "FREQ") == "0.0"
-
     @pytest.mark.asyncio
     async def test_multi_instrument_same_driver(self, registry):
-        """Multiple instruments sharing same driver module."""
+        """Instruments sharing a driver module keep independent values."""
         registry.add("pm1", DRYRUN_PATH, config={"resources": ["POWER"]})
         registry.add("pm2", DRYRUN_PATH, config={"resources": ["POWER"]})
-
-        registry.lock("pm1", SESSION_1)
-        registry.lock("pm2", SESSION_1)
-        await registry.init_instrument("pm1")
-        await registry.init_instrument("pm2")
-
-        # Independent state
         await registry.write("pm1", "POWER", "10.5")
         await registry.write("pm2", "POWER", "20.3")
-
         assert await registry.read("pm1", "POWER") == "10.5"
         assert await registry.read("pm2", "POWER") == "20.3"
-
-    @pytest.mark.asyncio
-    async def test_handover_with_align(self, registry):
-        """Client handover: session 1 UNLOCK → session 2 LOCK + ALIGN."""
-        registry.add("pm1", DRYRUN_PATH, config={"resources": ["POWER"]})
-        registry.lock("pm1", SESSION_1)
-        await registry.init_instrument("pm1")
-        await registry.write("pm1", "POWER", "42.0")
-
-        # Session 1 unlocks
-        registry.unlock("pm1", SESSION_1)
-        assert registry.get("pm1").state == InstrumentState.IDLE
-
-        # Session 2 takes over with ALIGN (accepts current state)
-        registry.lock("pm1", SESSION_2)
-        await registry.align("pm1")
-        assert registry.get("pm1").state == InstrumentState.READY
-
-    @pytest.mark.asyncio
-    async def test_fault_preserves_lock(self, registry):
-        """FAULT state keeps lock owner."""
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
-        inst = registry.get("vsg")
-        inst.state = InstrumentState.FAULT
-
-        assert inst.lock_owner == SESSION_1
-        assert inst.state == InstrumentState.FAULT
-
-        # Reset → LOCKED (still owned)
-        await registry.reset("vsg")
-        assert inst.state == InstrumentState.LOCKED
-        assert inst.lock_owner == SESSION_1

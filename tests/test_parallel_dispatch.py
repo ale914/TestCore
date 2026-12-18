@@ -15,31 +15,14 @@ SESSION_1 = 1
 
 @pytest.fixture(autouse=True)
 def reset_all():
-    """Reset registry and dispatcher state before each test."""
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
-
+    """Reset dispatcher state before each test."""
     dispatcher._dispatch_lock = None
-
-    from testcore.health import get_health_monitor
-    get_health_monitor().stop_all()
-
-    from testcore.watch import get_watch_manager
-    get_watch_manager().stop_all()
-    get_watch_manager()._watches.clear()
 
 
 async def _setup_ready(name):
     ctx = {"session_id": SESSION_1}
+    await dispatcher.dispatch(["BTAKE"], ctx)
     await dispatcher.dispatch(["IADD", name, DRYRUN_PATH], ctx)
-    await dispatcher.dispatch(["ILOCK", name], ctx)
-    await dispatcher.dispatch(["IINIT", name], ctx)
 
 
 class TestSerialDispatch:
@@ -67,6 +50,7 @@ class TestSerialDispatch:
 
     @pytest.mark.asyncio
     async def test_iadd_works(self):
+        await dispatcher.dispatch(["BTAKE"], {"session_id": SESSION_1})
         response = await dispatcher.dispatch(
             ["IADD", "vsg", DRYRUN_PATH], {"session_id": SESSION_1})
         assert response == b'+OK\r\n'
@@ -116,19 +100,20 @@ class TestIReadParallel:
         assert r.startswith(b'*2\r\n')
 
     @pytest.mark.asyncio
-    async def test_imread_requires_lock(self):
-        """IMREAD returns error if caller doesn't hold the lock."""
+    async def test_imread_requires_the_bench(self):
+        """IMREAD returns error if the caller is not the controller."""
         await _setup_ready("inst1")
         other_ctx = {"session_id": 99}
         r = await dispatcher.dispatch(["IMREAD", "inst1:VOUT"], other_ctx)
-        assert r.startswith(b'-')
+        assert r.startswith(b'-LOCKED')
 
     @pytest.mark.asyncio
     async def test_imread_unknown_instrument(self):
         """IMREAD returns error for unknown instrument."""
         ctx = {"session_id": SESSION_1}
+        await dispatcher.dispatch(["BTAKE"], ctx)
         r = await dispatcher.dispatch(["IMREAD", "noexist:VOUT"], ctx)
-        assert r.startswith(b'-')
+        assert r.startswith(b'-DRIVER')
 
     @pytest.mark.asyncio
     async def test_imread_no_args_error(self):

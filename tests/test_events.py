@@ -83,9 +83,9 @@ class TestEventBus:
     def test_unsubscribe_all(self, bus):
         handler = make_mock_handler(1)
         bus.subscribe(handler, "instrument")
-        bus.subscribe(handler, "lock")
+        bus.subscribe(handler, "bench")
         removed = bus.unsubscribe_all(handler)
-        assert sorted(removed) == ["instrument", "lock"]
+        assert sorted(removed) == ["bench", "instrument"]
         assert bus.subscriber_channels(handler) == []
 
     def test_subscriber_channels(self, bus):
@@ -118,9 +118,9 @@ class TestEventBus:
     @pytest.mark.asyncio
     async def test_publish_message_format(self, bus):
         handler = make_mock_handler(1)
-        bus.subscribe(handler, "lock")
+        bus.subscribe(handler, "bench")
 
-        await bus.publish("lock",
+        await bus.publish("bench",
                           {"type": "acquired", "instrument": "vsg"})
 
         data = handler._write.call_args[0][0]
@@ -130,7 +130,7 @@ class TestEventBus:
 
         assert isinstance(result, list)
         assert result[0] == "event"
-        assert result[1] == "lock"
+        assert result[1] == "bench"
         # Third element is JSON payload
         import json
         payload = json.loads(result[2])
@@ -162,7 +162,7 @@ class TestEventBus:
         h1 = make_mock_handler(1)
         h2 = make_mock_handler(2)
         bus.subscribe(h1, "instrument")
-        bus.subscribe(h2, "lock")
+        bus.subscribe(h2, "bench")
 
         await bus.publish("instrument", {"type": "ADD"})
         h1._write.assert_called_once()
@@ -187,11 +187,11 @@ class TestSubscribeCommand:
     async def test_subscribe_multiple_channels(self, mock_server):
         handler = make_mock_handler(1)
         response = await handle_subscribe(
-            ["instrument", "lock"], ctx(1, handler))
+            ["instrument", "bench"], ctx(1, handler))
         parser = RESPParser()
         messages = parser.feed(response)
         assert messages[0] == ["subscribe", "instrument", 1]
-        assert messages[1] == ["subscribe", "lock", 2]
+        assert messages[1] == ["subscribe", "bench", 2]
 
     @pytest.mark.asyncio
     async def test_subscribe_invalid_channel(self, mock_server):
@@ -251,21 +251,21 @@ class TestUnsubscribeCommand:
     async def test_unsubscribe_specific(self, mock_server):
         handler = make_mock_handler(1)
         await handle_subscribe(
-            ["instrument", "lock"], ctx(1, handler))
+            ["instrument", "bench"], ctx(1, handler))
 
         response = await handle_unsubscribe(
             ["instrument"], ctx(1, handler))
         parser = RESPParser()
         messages = parser.feed(response)
         assert messages[0] == ["unsubscribe", "instrument", 1]
-        # Still subscribed to lock, so still in subscriber mode
+        # Still subscribed to bench, so still in subscriber mode
         assert handler.subscribing is True
 
     @pytest.mark.asyncio
     async def test_unsubscribe_all(self, mock_server):
         handler = make_mock_handler(1)
         await handle_subscribe(
-            ["instrument", "lock"], ctx(1, handler))
+            ["instrument", "bench"], ctx(1, handler))
 
         response = await handle_unsubscribe([], ctx(1, handler))
         parser = RESPParser()

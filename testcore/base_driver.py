@@ -26,7 +26,7 @@ class TransportTimeout(DriverError):
     """The instrument did not answer within the transport timeout.
 
     Raised by the transports. The registry treats it like its own watchdog
-    timeout: the instrument becomes UNRESPONSIVE.
+    timeout: the instrument goes to FAULT.
     """
     pass
 
@@ -42,7 +42,7 @@ class BaseDriver(ABC):
     # generators): their safe state matters, and a failure to reach it must be
     # reported (see safe_state). False for analysis instruments (oscilloscopes,
     # analyzers): there is nothing dangerous to switch off.
-    # Shown by IINFO as safe_state:critical / safe_state:best_effort.
+    # Shown by BINFO as "source": true / false.
     SAFE_STATE_CRITICAL = False
 
     @abstractmethod
@@ -160,8 +160,8 @@ class BaseDriver(ABC):
     def safe_state(self) -> None:
         """Put instrument in safe/idle state.
 
-        Called on IUNLOCK, client disconnect, IREMOVE, server shutdown and
-        when a watch guard trips.
+        Called when the bench is released or lost (BRELEASE, the controller
+        disconnecting), on IREMOVE, ISAFE, BSAFE and server shutdown.
 
         There are two kinds of instruments.
 
@@ -175,10 +175,10 @@ class BaseDriver(ABC):
             instrument that no longer answers raises no error by itself.
           - Then raise DriverError describing what could not be done.
             Do not swallow the failure: the exception is the only way the
-            server can know the instrument was NOT made safe. It then reports
-            FAULT instead of IDLE, and on IUNLOCK keeps the lock so the owner
-            can retry. Every caller catches the exception, so raising never
-            stops the cleanup of the other instruments.
+            server can know the instrument was NOT made safe. It then puts
+            the instrument in FAULT and names it when the bench is released.
+            Every caller catches the exception, so raising never stops the
+            cleanup of the other instruments.
           - Be quick: use a short timeout.
           ScpiDriver._make_safe(commands) does all of this.
 

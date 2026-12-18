@@ -9,7 +9,7 @@ import pytest
 
 from testcore.commands import (
     handle_instrument_add, handle_instrument_remove,
-    handle_instrument_init, handle_lock, handle_unlock,
+    handle_bench_take, handle_bench_release,
     handle_watch, handle_unwatch, handle_watches,
     handle_write, handle_read,
 )
@@ -21,33 +21,10 @@ DRYRUN = "dryrun"
 CTX = {"session_id": 1}
 
 
-@pytest.fixture(autouse=True)
-def reset_all():
-    """Reset registry, store and watch manager before each test."""
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
-
-    store = get_store()
-    store._data.clear()
-    store._meas.clear()
-
-    wm = get_watch_manager()
-    wm.stop_all()
-    wm._watches.clear()
-    wm._trips.clear()
-
-
 async def _setup_ready_instrument(name="sim"):
-    """Helper: IADD + ILOCK + IINIT → READY."""
+    """Helper: BTAKE + IADD."""
+    await handle_bench_take([], CTX)
     await handle_instrument_add([name, DRYRUN], CTX)
-    await handle_lock([name], CTX)
-    await handle_instrument_init([name], CTX)
     return get_registry().get(name)
 
 
@@ -76,23 +53,23 @@ class TestIWatchValidation:
 
     @pytest.mark.asyncio
     async def test_instrument_not_found(self):
+        await handle_bench_take([], CTX)
         r = await handle_watch(["noexist", "VOUT", "500"], CTX)
-        assert b"-" in r[:1]
+        assert r.startswith(b"-DRIVER")
 
     @pytest.mark.asyncio
-    async def test_instrument_not_ready(self):
-        await handle_instrument_add(["sim", DRYRUN], CTX)
-        await handle_lock(["sim"], CTX)
-        # LOCKED but not IINIT — not READY
+    async def test_instrument_in_fault(self):
+        inst = await _setup_ready_instrument()
+        get_registry()._fault(inst, "no answer")
         r = await handle_watch(["sim", "VOUT", "500"], CTX)
-        assert b"NOTINIT" in r or b"not READY" in r
+        assert r.startswith(b"-FAULT")
 
     @pytest.mark.asyncio
-    async def test_requires_lock_owner(self):
+    async def test_requires_the_bench(self):
         await _setup_ready_instrument()
         other_ctx = {"session_id": 99}
         r = await handle_watch(["sim", "VOUT", "500"], other_ctx)
-        assert b"LOCKED" in r or b"IDLE" in r
+        assert r.startswith(b"-LOCKED")
 
     @pytest.mark.asyncio
     async def test_unknown_resource(self):
@@ -274,15 +251,15 @@ class TestGuardTrip:
 
     @pytest.mark.asyncio
     async def test_guard_trip_max(self):
-        """Value above MAX trips: the session is latched, the instrument is not faulted."""
+        """Value above MAX trips: the bench is latched, the instrument is not faulted."""
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "15.0"  # above MAX=10
 
         await handle_watch(["sim", "VOUT", "100", "MAX=10.0", "DO", "IWRITE sim CH1 0"], CTX)
         await asyncio.sleep(0.35)
 
-        assert get_watch_manager().trip_for(1) is not None
-        assert inst.state == InstrumentState.READY
+        assert get_watch_manager().trip() is not None
+        assert inst.state == InstrumentState.OK
         meas = get_store().get_meas("sim", "VOUT")
         assert meas.status == "GUARD_FAULT"
 
@@ -295,7 +272,7 @@ class TestGuardTrip:
         await handle_watch(["sim", "VOUT", "100", "MIN=3.2", "DO", "IWRITE sim CH1 0"], CTX)
         await asyncio.sleep(0.35)
 
-        assert "MIN" in get_watch_manager().trip_for(1).cause
+        assert "MIN" in get_watch_manager().trip().cause
 
     @pytest.mark.asyncio
     async def test_no_trip_within_range(self):
@@ -306,8 +283,8 @@ class TestGuardTrip:
         await handle_watch(["sim", "VOUT", "100", "MIN=3.0", "MAX=10.0", "DO", "NONE"], CTX)
         await asyncio.sleep(0.35)
 
-        assert get_watch_manager().trip_for(1) is None
-        assert inst.state == InstrumentState.READY
+        assert get_watch_manager().trip() is None
+        assert inst.state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_no_trip_without_thresholds(self):
@@ -318,8 +295,8 @@ class TestGuardTrip:
         await handle_watch(["sim", "VOUT", "100"], CTX)
         await asyncio.sleep(0.35)
 
-        assert get_watch_manager().trip_for(1) is None
-        assert inst.state == InstrumentState.READY
+        assert get_watch_manager().trip() is None
+        assert inst.state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_watch_keeps_reading_after_a_trip(self):
@@ -338,23 +315,23 @@ class TestGuardTrip:
         assert meas.value == "5.0"
         assert meas.status == "OK"
         # In range again, but only the controller reopens the commands
-        assert get_watch_manager().trip_for(1) is not None
+        assert get_watch_manager().trip() is not None
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle — IUNLOCK and disconnect cleanup
+# Lifecycle — BRELEASE and IREMOVE cleanup
 # ---------------------------------------------------------------------------
 
 class TestWatchLifecycle:
 
     @pytest.mark.asyncio
-    async def test_iunlock_stops_watches(self):
-        """IUNLOCK stops all watches on the instrument."""
+    async def test_brelease_stops_watches(self):
+        """BRELEASE stops every watch."""
         await _setup_ready_instrument()
         await handle_watch(["sim", "VOUT", "100"], CTX)
         assert get_watch_manager().has_watch("sim", "VOUT")
 
-        await handle_unlock(["sim"], CTX)
+        await handle_bench_release([], CTX)
         assert not get_watch_manager().has_watch("sim", "VOUT")
 
     @pytest.mark.asyncio
@@ -368,8 +345,8 @@ class TestWatchLifecycle:
         assert not get_watch_manager().has_watch("sim", "VOUT")
 
     @pytest.mark.asyncio
-    async def test_watch_skips_non_ready(self):
-        """Watch loop skips reading when instrument is not READY."""
+    async def test_watch_skips_faulted_instrument(self):
+        """A watch without thresholds waits while the instrument is in FAULT."""
         inst = await _setup_ready_instrument()
         inst.driver._state["VOUT"] = "5.0"
 
@@ -378,8 +355,7 @@ class TestWatchLifecycle:
         first_meas = get_store().get_meas("sim", "VOUT")
         assert first_meas is not None
 
-        # Force non-READY state
-        inst.state = InstrumentState.LOCKED
+        get_registry()._fault(inst, "no answer")
         prev_ts = first_meas.ts
         await asyncio.sleep(0.25)
 

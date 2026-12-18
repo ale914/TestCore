@@ -14,11 +14,11 @@ from typing import Callable, Awaitable
 from .protocol import RESPSerializer
 from .store import get_store
 from .instruments import (
-    get_registry, InstrumentState, IdleError, NotInitError, FaultError, LockedError
+    get_registry, InstrumentState, IdleError, FaultError, LockedError
 )
 from .base_driver import DriverError
 from .events import (
-    publish_kv_event, publish_instrument_event, publish_lock_event,
+    publish_kv_event, publish_instrument_event, publish_bench_event,
     publish_meas_event, get_event_bus, VALID_CHANNELS, is_valid_channel,
 )
 from .journal import get_journal
@@ -41,8 +41,8 @@ class CommandDispatcher:
         instrument command too;
       - the actions of a watch guard (run_action): the reflex must act while
         the controller is busy.
-    Transport-level concurrency (watch, health, IMREAD, guard actions) is
-    handled by the per-instrument lock in _call_driver().
+    Transport-level concurrency (watch, IMREAD, guard actions) is handled by
+    the per-instrument lock in _call_driver().
     """
 
     def __init__(self):
@@ -62,19 +62,20 @@ class CommandDispatcher:
 
     # Passive commands: answered at once, outside the queue of the commands
     # that act on the bench. A command may be listed here ONLY if its handler
-    # never awaits and never calls a driver (so not IINFO, IRESOURCES, IPING).
+    # never awaits and never calls a driver. They are what an observer uses.
     _NO_QUEUE: frozenset = frozenset({
-        "PING", "TIME", "INFO", "COMMAND LIST", "DRIVER LIST", "JOURNAL", "DUMP",
+        "PING", "TIME", "INFO", "COMMAND LIST", "DRIVER LIST", "JOURNAL",
         "CLIENT ID", "CLIENT LIST", "CLIENT NAME",
         "MONITOR", "SUBSCRIBE", "UNSUBSCRIBE",
         "KGET", "KMGET", "KEXISTS", "KKEYS", "KDBSIZE", "KGETALL",
-        "ILIST", "ILOCKED", "IWATCHES", "BENCH",
+        "BINFO", "ILIST", "IRESOURCES", "IWATCHES",
         "MGET", "MGETALL", "MKEYS",
     })
 
-    # Refused while a guard of the session has tripped and was not confirmed
-    # with BCLEAR: the commands a sequence would go on measuring with.
-    # Recovery stays open: ISAFE, BSAFE, IRESET, IINIT, IUNLOCK, IUNWATCH.
+    # Refused to the controller while a guard has tripped and was not
+    # confirmed with BCLEAR: the commands a sequence would go on measuring
+    # with. Recovery stays open: ISAFE, BSAFE, IRECONNECT, IINIT, IUNWATCH,
+    # BRELEASE.
     _TRIP_BLOCKED: frozenset = frozenset({
         "IREAD", "IWRITE", "IRAW", "IMREAD", "IWAIT", "ILOAD", "ISAVE",
     })
@@ -122,6 +123,12 @@ class CommandDispatcher:
         client_name = (getattr(client_handler, "name", "") or ""
                        ) if client_handler is not None else ""
 
+        # The journal is the story of the control connection: a command is
+        # written if its session holds the bench before or after it (BTAKE
+        # makes a controller, BRELEASE ends one). Observers are not written
+        bench = get_registry().bench
+        controller = bench.owner == session_id
+
         if cmd_name in self._NO_QUEUE:
             response = await self._run(handler, args, context)
         else:
@@ -131,27 +138,29 @@ class CommandDispatcher:
                 # Checked inside the queue: a guard may have tripped while
                 # this command was waiting for the one before it
                 trip = None
-                if cmd_name in self._TRIP_BLOCKED:
+                if (cmd_name in self._TRIP_BLOCKED
+                        and get_registry().bench.owner == session_id):
                     from .watch import get_watch_manager
-                    trip = get_watch_manager().trip_for(session_id)
+                    trip = get_watch_manager().trip()
                 if trip is not None:
                     response = (f"-TRIPPED {trip.describe()}; "
                                 f"confirm with BCLEAR\r\n").encode()
                 else:
                     response = await self._run(handler, args, context)
 
-        await self._record(session_id, client_name, cmd_name, command, response)
+        await self._record(session_id, client_name, cmd_name, command, response,
+                           journal=controller or bench.owner == session_id)
         return response
 
-    async def run_action(self, command: list[str], session_id: int | None,
-                         author: str) -> bytes:
-        """Run one action of a watch guard, on behalf of the session that owns it.
+    async def run_action(self, command: list[str], author: str) -> bytes:
+        """Run one action of a watch guard, on behalf of the controller.
 
         Outside the queue and the trip latch: the guard acts while the
         controller is in the middle of a command, and after the latch is set.
         The per-instrument lock still applies, so an action on an instrument
         that is executing something waits for that exchange only.
         """
+        session_id = get_registry().bench.owner
         cmd_name = command[0].upper() if command else ""
         handler = self._handlers.get(cmd_name)
         if handler is None or cmd_name not in self.ACTION_COMMANDS:
@@ -172,10 +181,19 @@ class CommandDispatcher:
             return RESPSerializer.error(f"command execution failed: {e}")
 
     async def _record(self, session_id, client_name: str, cmd_name: str,
-                      command: list[str], response: bytes) -> None:
-        """Journal the command and show it to MONITOR clients."""
-        status = "error" if response[:1] == b"-" else "ok"
-        get_journal().record(session_id, client_name, command, status)
+                      command: list[str], response: bytes,
+                      journal: bool = True) -> None:
+        """Journal the command and show it to MONITOR clients.
+
+        MONITOR shows every command of every client; the journal only those
+        of the controller (and the actions of the guards, which act for it).
+        """
+        if journal:
+            # An error is written with its text: the journal is read
+            # afterwards, by somebody who was not there
+            status = (response[1:].decode(errors="replace").strip()
+                      if response[:1] == b"-" else "ok")
+            get_journal().record(session_id, client_name, command, status)
 
         if cmd_name != "MONITOR":
             if self._get_server is None:
@@ -202,12 +220,37 @@ def _session_id(context: dict | None) -> int | None:
     return (context or {}).get("session_id")
 
 
-def _require_lock(inst, inst_name: str, session_id: int):
-    """Raise IdleError/LockedError if session doesn't hold the lock."""
-    if inst.lock_owner != session_id:
-        if inst.lock_owner is None:
-            raise IdleError(f"{inst_name} not locked")
-        raise LockedError(f"{inst_name} owned by session {inst.lock_owner}")
+# What a handler turns into a refusal with its prefix (see _state_error)
+_REFUSALS = (IdleError, LockedError, FaultError, DriverError)
+
+
+def _client_name(session_id: int | None) -> str:
+    """The name a session gave itself with CLIENT NAME, or ''."""
+    from .server import get_server
+    server = get_server()
+    handler = server.client_handlers.get(session_id) if server else None
+    return (getattr(handler, "name", "") or "") if handler else ""
+
+
+def _holder() -> str:
+    """Who holds the bench, for a refusal: 'TCSeq (session 3) since 09:12:05'."""
+    bench = get_registry().bench
+    name = _client_name(bench.owner)
+    who = f"{name} (session {bench.owner})" if name else f"session {bench.owner}"
+    since = time.strftime("%H:%M:%S", time.localtime(bench.since))
+    return f"{who} since {since}"
+
+
+def _require_bench(context: dict | None) -> None:
+    """Raise unless the caller is the controller: the session holding the bench.
+
+    Every command that acts on an instrument or on the bench starts here.
+    """
+    owner = get_registry().bench.owner
+    if owner is None:
+        raise IdleError("bench not taken: BTAKE first")
+    if owner != _session_id(context):
+        raise LockedError(f"bench in use by {_holder()}")
 
 
 async def handle_ping(args: list[str], context: dict = None) -> bytes:
@@ -405,10 +448,195 @@ async def handle_flushdb(args: list[str], context: dict = None) -> bytes:
 
 
 
-# Instrument Command Handlers (spec §6.3)
+# Bench Command Handlers
+
+async def release_bench(cause: str) -> list[tuple[str, str]]:
+    """The bench is lost: one rule, whatever the cause (BRELEASE, or the
+    connection of the controller closed).
+
+    Guards stopped, every instrument made safe, last values marked stale,
+    bench free, and an event for whoever observes. Returns [(name, error)]
+    for the instruments that could not be made safe.
+    """
+    from .watch import get_watch_manager
+    registry = get_registry()
+    store = get_store()
+    session = registry.bench.owner
+    name = _client_name(session)
+
+    # Guards first: they must not fire on a bench that is being switched off
+    get_watch_manager().stop_all()
+    failed = await registry.lose_bench(cause, name)
+
+    for inst_name in registry.list_instruments():
+        for _, resource, meas in store.invalidate_meas(inst_name):
+            await publish_meas_event(
+                inst_name, resource, meas.value, meas.ts, meas.status)
+    who = f"{name} (session {session})" if name else f"session {session}"
+    get_journal().fact(
+        f"BENCH LOST: {cause}; controller {who}; "
+        + ("NOT safe: " + ", ".join(n for n, _ in failed) if failed
+           else "every instrument safe"))
+    await publish_bench_event(
+        "lost", session, name=name, cause=cause,
+        not_safe=[n for n, _ in failed])
+    return failed
+
+
+def _bench_document() -> str:
+    """The state of the bench, as JSON (BINFO, and the answer to BTAKE)."""
+    from .watch import get_watch_manager
+    registry = get_registry()
+    wm = get_watch_manager()
+    bench = registry.bench
+
+    owner = None
+    if bench.owner is not None:
+        owner = {"session": bench.owner,
+                 "name": _client_name(bench.owner),
+                 "since": bench.since}
+    trip = wm.trip()
+    if trip is not None:
+        trip = {"instrument": trip.instrument, "resource": trip.resource,
+                "cause": trip.cause, "ts": trip.ts, "outcome": trip.outcome}
+
+    instruments = {}
+    for name, inst in registry._instruments.items():     # bench order
+        instruments[name] = {
+            "driver": inst.driver_path,
+            "state": inst.state.value,
+            "reason": inst.fault_reason,
+            "source": inst.is_source,
+            "watches": len(wm._watches.get(name, {})),
+            "calls": inst.total_calls,
+            "errors": inst.total_errors,
+            "mean_response_ms": round(inst.mean_response_ms, 3),
+        }
+    journal = get_journal()
+    return json.dumps({
+        "owner": owner,
+        "trip": trip,
+        "last_loss": bench.last_loss,
+        "instruments": instruments,
+        # Where the journal is written; "error" is set while the file is not
+        # as it should be, "lost" counts the lines that are not in it
+        "journal": None if journal.file_path is None else {
+            "file": journal.file_path,
+            "error": journal.file_error,
+            "lost": journal.file_lost,
+        },
+    }, indent=2)
+
+
+async def handle_bench_info(args: list[str], context: dict = None) -> bytes:
+    """Handle BINFO — who holds the bench, the state of every instrument,
+    the guard that tripped, how the bench was lost the last time. For anyone.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BINFO' command")
+    return RESPSerializer.bulk_string(_bench_document())
+
+
+async def handle_bench_take(args: list[str], context: dict = None) -> bytes:
+    """Handle BTAKE — take the bench: this connection becomes the controller.
+
+    Refused while another session holds it. Answers with the state of the
+    bench (same as BINFO): whoever takes it sees at once an instrument in
+    FAULT or a bench that was not made safe the last time.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BTAKE' command")
+    session_id = _session_id(context)
+    if session_id is None:
+        return RESPSerializer.error("no session context")
+
+    registry = get_registry()
+    owner = registry.bench.owner
+    if owner is not None and owner != session_id:
+        return _state_error(LockedError(f"bench in use by {_holder()}"))
+    if owner is None:
+        registry.take(session_id)
+        await publish_bench_event(
+            "taken", session_id, name=_client_name(session_id))
+    return RESPSerializer.bulk_string(_bench_document())
+
+
+async def handle_bench_release(args: list[str], context: dict = None) -> bytes:
+    """Handle BRELEASE — make every instrument safe and free the bench.
+
+    The bench is freed even if an instrument could not be made safe: the
+    answer says which, and BINFO keeps it for whoever comes next.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BRELEASE' command")
+    try:
+        _require_bench(context)
+    except _REFUSALS as e:
+        return _state_error(e)
+
+    failed = await release_bench("released")
+    if failed:
+        return _state_error(FaultError(
+            "bench released, NOT safe: "
+            + "; ".join(error for _, error in failed)))
+    return RESPSerializer.simple_string("OK")
+
+
+async def handle_bench_safe(args: list[str], context: dict = None) -> bytes:
+    """Handle BSAFE — switch off every source, keep the bench.
+
+    Only source instruments (SAFE_STATE_CRITICAL), in the order they were
+    added to the bench. Analysis instruments keep their configuration.
+    Every source is attempted; the answer lists those that are not safe.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BSAFE' command")
+
+    registry = get_registry()
+    try:
+        _require_bench(context)
+    except _REFUSALS as e:
+        return _state_error(e)
+    if not registry.sources():
+        # Saying OK would let the caller believe something was switched off
+        return RESPSerializer.error(
+            "ERR no source instrument to switch off "
+            "(only drivers declared as sources are)")
+    failed = await registry.safe_sources()
+    if failed:
+        return _state_error(FaultError(
+            "not safe: " + "; ".join(error for _, error in failed)))
+    return RESPSerializer.simple_string("OK")
+
+
+async def handle_bench_clear(args: list[str], context: dict = None) -> bytes:
+    """Handle BCLEAR — "I have seen the trip, go on".
+
+    Reopens the instrument commands and arms the guards again.
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'BCLEAR' command")
+    try:
+        _require_bench(context)
+    except _REFUSALS as e:
+        return _state_error(e)
+
+    from .watch import get_watch_manager
+    get_watch_manager().clear()
+    return RESPSerializer.simple_string("OK")
+
+
+# Instrument Command Handlers
 
 async def handle_instrument_add(args: list[str], context: dict = None) -> bytes:
     """Handle IADD name driver [address] [key=value ...].
+
+    key=value options go to the transport and to the driver's connect config.
 
     IADD awg agilent33500 TCPIP0::192.168.1.50::inst0::INSTR
     IADD pm keysight_u2000 COM3 baudrate=115200 timeout=10000
@@ -443,60 +671,42 @@ async def handle_instrument_add(args: list[str], context: dict = None) -> bytes:
             return RESPSerializer.error(
                 "unexpected argument, use key=value for transport options")
 
-    # Extract health parameter (not a transport option)
-    health_interval = transport_opts.pop("health", None)
-    if health_interval is not None:
-        if not isinstance(health_interval, (int, float)) or \
-                health_interval < 1 or health_interval > 100:
-            return RESPSerializer.error(
-                "health interval must be 1-100 seconds")
-
     registry = get_registry()
     try:
-        inst = registry.add(name, driver_name, address,
-                            transport_opts=transport_opts or None)
-        if health_interval is not None:
-            inst.health_interval = float(health_interval)
-            from .health import get_health_monitor
-            get_health_monitor().start(inst)
+        _require_bench(context)
+        # The options are the driver's settings and the transport's: an
+        # instrument without an address is told what it is the same way
+        registry.add(name, driver_name, address,
+                     config=dict(transport_opts) or None,
+                     transport_opts=transport_opts or None)
         await publish_instrument_event("ADD", name, driver=driver_name)
         return RESPSerializer.simple_string("OK")
-    except DriverError as e:
-        return RESPSerializer.error(f"DRIVER {e}")
+    except _REFUSALS as e:
+        return _state_error(e)
 
 
 async def handle_instrument_remove(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.REMOVE name."""
-    if len(args) < 1:
+    """Handle IREMOVE name — safe state, disconnect, off the bench."""
+    if len(args) != 1:
         return RESPSerializer.error(
             "wrong number of arguments for 'IREMOVE' command")
 
+    name = args[0]
     registry = get_registry()
-    session_id = _session_id(context)
     try:
-        inst = registry.get(args[0])
-    except DriverError as e:
-        return RESPSerializer.error(f"DRIVER {e}")
-    # An instrument in use by another session cannot be removed under it
-    if inst.lock_owner is not None and inst.lock_owner != session_id:
-        return _state_error(
-            LockedError(f"{args[0]} owned by session {inst.lock_owner}"))
-
-    from .health import get_health_monitor
-    from .watch import get_watch_manager
-    get_watch_manager().stop_instrument(args[0])
-    get_health_monitor().stop(args[0])
-
-    try:
-        registry.remove(args[0])
-        await publish_instrument_event("REMOVE", args[0])
+        _require_bench(context)
+        registry.get(name)
+        from .watch import get_watch_manager
+        get_watch_manager().stop_instrument(name)
+        await registry.remove(name)
+        await publish_instrument_event("REMOVE", name)
         return RESPSerializer.simple_string("OK")
-    except DriverError as e:
-        return RESPSerializer.error(f"DRIVER {e}")
+    except _REFUSALS as e:
+        return _state_error(e)
 
 
 async def handle_instrument_init(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.INIT name [config_file_path] [TST]."""
+    """Handle IINIT name [config_file_path] [TST]."""
     if len(args) < 1:
         return RESPSerializer.error(
             "wrong number of arguments for 'IINIT' command")
@@ -512,92 +722,58 @@ async def handle_instrument_init(args: list[str], context: dict = None) -> bytes
 
     registry = get_registry()
     try:
-        inst = registry.get(name)
-        _require_lock(inst, name, _session_id(context))
+        _require_bench(context)
         await registry.init_instrument(name, config_path, selftest=selftest)
         await publish_instrument_event("INIT", name)
         return RESPSerializer.simple_string("OK")
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
-async def handle_instrument_info(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.INFO name."""
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'IINFO' command")
+async def handle_instrument_reconnect(args: list[str], context: dict = None) -> bytes:
+    """Handle IRECONNECT name — close and reopen the connection.
 
+    The only way out of FAULT. Settings are not restored: after a
+    reconnection the instrument is as it answers, and the controller decides
+    what to send again.
+    """
+    if len(args) != 1:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'IRECONNECT' command")
+
+    name = args[0]
     registry = get_registry()
     try:
-        inst = registry.get(args[0])
-        try:
-            driver_info = inst.driver.info()
-        except Exception:
-            driver_info = {}
-
-        lines = [
-            f"name:{inst.name}",
-            f"driver:{inst.driver_path}",
-            f"state:{inst.state.value}",
-            f"resources:{len(inst.resources)}",
-            f"lock_owner:{inst.lock_owner or 'none'}",
-            f"total_calls:{inst.total_calls}",
-            f"total_errors:{inst.total_errors}",
-            f"mean_response_ms:{inst.mean_response_ms:.3f}",
-        ]
-        for k, v in driver_info.items():
-            lines.append(f"{k}:{v}")
-        critical = getattr(inst.driver, "SAFE_STATE_CRITICAL", False)
-        lines.append(
-            f"safe_state:{'critical' if critical else 'best_effort'}")
-
-        if inst.health_interval is not None:
-            import time as _time
-            ago = _time.monotonic() - inst.last_call_ok
-            lines.append(f"health_interval:{inst.health_interval:.0f}s")
-            lines.append(f"health_failures:{inst.health_failures}")
-            lines.append(f"health_last_ok:{ago:.1f}s ago")
-
-        return RESPSerializer.bulk_string("\r\n".join(lines))
-    except DriverError as e:
-        return RESPSerializer.error(f"NORESOURCE {e}")
+        _require_bench(context)
+        await registry.reconnect(name)
+        await publish_instrument_event("RECONNECT", name)
+        return RESPSerializer.simple_string("OK")
+    except _REFUSALS as e:
+        return _state_error(e)
 
 
 async def handle_instrument_list(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.LIST."""
+    """Handle ILIST."""
     registry = get_registry()
     instruments = registry.list_instruments()
     return RESPSerializer.array(instruments)
 
 
 async def handle_instrument_resources(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.RESOURCES name."""
+    """Handle IRESOURCES name — the parameters of an instrument, for anyone.
+
+    Answers from what was read when the instrument was connected or
+    initialised: the instrument is not asked.
+    """
     if len(args) < 1:
         return RESPSerializer.error(
             "wrong number of arguments for 'IRESOURCES' command")
 
     registry = get_registry()
     try:
-        inst = registry.get(args[0])
-        # Always call discover() for fresh resource list (spec §6.3.2)
-        resources = inst.driver.discover()
-        return RESPSerializer.array(resources)
+        return RESPSerializer.array(list(registry.get(args[0]).resources))
     except DriverError as e:
         return RESPSerializer.error(f"NORESOURCE {e}")
-
-
-async def handle_instrument_ping(args: list[str], context: dict = None) -> bytes:
-    """Handle IPING name. Send *IDN? without lock. Works in any state."""
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'IPING' command")
-
-    registry = get_registry()
-    try:
-        result = await registry.ping(args[0])
-        return RESPSerializer.bulk_string(result)
-    except (FaultError, DriverError) as e:
-        return _state_error(e)
 
 
 async def handle_instrument_wait(args: list[str], context: dict = None) -> bytes:
@@ -606,27 +782,23 @@ async def handle_instrument_wait(args: list[str], context: dict = None) -> bytes
         return RESPSerializer.error(
             "wrong number of arguments for 'IWAIT' command")
 
-    name = args[0]
-    session_id = _session_id(context)
     registry = get_registry()
-
     try:
-        inst = registry.get(name)
-        _require_lock(inst, name, session_id)
-        await registry.wait_complete(name)
+        _require_bench(context)
+        await registry.wait_complete(args[0])
         return RESPSerializer.simple_string("OK")
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
-def _check_actions(raw: list[str], session_id: int) -> list[list[str]]:
+def _check_actions(raw: list[str]) -> list[list[str]]:
     """Parse and check the actions of a guard (the strings after DO).
 
     DO NONE (signal only) is handled by the caller: NONE is not an action.
 
     A mistake must come out when the guard is declared, not when it trips.
-    Raises ValueError with the message for the client, or a state error if an
-    action names an instrument the session does not hold.
+    Raises ValueError with the message for the client, or DriverError if an
+    action names an instrument that is not on the bench.
     """
     registry = get_registry()
     actions = []
@@ -643,15 +815,14 @@ def _check_actions(raw: list[str], session_id: int) -> list[list[str]]:
         if name == "BSAFE":
             if rest:
                 raise ValueError("BSAFE takes no arguments")
-            if not registry.sources_of(session_id):
+            if not registry.sources():
                 raise ValueError(
-                    "action 'BSAFE': the session holds no source instrument "
+                    "action 'BSAFE': the bench has no source instrument "
                     "(only drivers declared as sources are switched off)")
         else:
             if not rest:
                 raise ValueError(f"action '{text}': instrument missing")
-            target = rest[0].split(":", 1)[0]
-            _require_lock(registry.get(target), target, session_id)
+            registry.get(rest[0].split(":", 1)[0])
             wanted = {"ISAFE": 1, "IRAW": 2,
                       "IWRITE": 2 if ":" in rest[0] else 3}[name]
             if len(rest) < wanted or (name == "ISAFE" and len(rest) != 1):
@@ -668,9 +839,9 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
       - DO action ...: each action is one string holding a command (ISAFE
         name, BSAFE, IWRITE name resource value, IRAW name command). They run
         in the written order when the threshold trips or the value cannot be
-        read, and the session is latched until BCLEAR.
+        read, and the bench is latched until BCLEAR.
       - DO NONE: signal only. The event GUARD_SIGNAL is sent; nothing is
-        switched off and the session is not latched.
+        switched off and the bench is not latched.
     """
     if len(args) < 3:
         return RESPSerializer.error(
@@ -678,7 +849,6 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
 
     name = args[0]
     resource = args[1]
-    session_id = _session_id(context)
 
     try:
         interval_ms = int(args[2])
@@ -725,85 +895,36 @@ async def handle_watch(args: list[str], context: dict = None) -> bytes:
 
     registry = get_registry()
     try:
+        _require_bench(context)
         inst = registry.get(name)
-        _require_lock(inst, name, session_id)
-        if inst.state != InstrumentState.READY:
-            return RESPSerializer.error("NOTINIT instrument not READY")
+        registry._check_ok(inst)
         if resource not in inst.resources:
             return RESPSerializer.error(f"NORESOURCE unknown resource: {resource}")
-        actions = _check_actions(raw_actions or [], session_id)
+        actions = _check_actions(raw_actions or [])
     except ValueError as e:
         return RESPSerializer.error(f"ERR {e}")
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
     from .watch import get_watch_manager
     get_watch_manager().start(inst, resource, interval_ms, min_val, max_val,
-                              actions=actions, owner=session_id,
-                              signal_only=signal_only)
+                              actions=actions, signal_only=signal_only)
     return RESPSerializer.simple_string("OK")
 
 
 async def handle_instrument_safe(args: list[str], context: dict = None) -> bytes:
-    """Handle ISAFE name — safe state of one instrument, lock and state kept."""
+    """Handle ISAFE name — safe state of one instrument, bench kept."""
     if len(args) != 1:
         return RESPSerializer.error(
             "wrong number of arguments for 'ISAFE' command")
 
-    name = args[0]
     registry = get_registry()
     try:
-        _require_lock(registry.get(name), name, _session_id(context))
-        await registry.safe(name)
+        _require_bench(context)
+        await registry.safe(args[0])
         return RESPSerializer.simple_string("OK")
-    except FaultError as e:
-        await publish_instrument_event("FAULT", name,
-                                       reason="safe_state_failed")
+    except _REFUSALS as e:
         return _state_error(e)
-    except (IdleError, LockedError, DriverError) as e:
-        return _state_error(e)
-
-
-async def handle_bench_safe(args: list[str], context: dict = None) -> bytes:
-    """Handle BSAFE — switch off every source of the session, keep the locks.
-
-    Only source instruments (SAFE_STATE_CRITICAL), in the order they were
-    added to the bench. Analysis instruments keep their configuration.
-    Every source is attempted; the answer lists those that are not safe.
-    """
-    if args:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'BSAFE' command")
-
-    registry = get_registry()
-    session_id = _session_id(context)
-    if not registry.sources_of(session_id):
-        # Saying OK would let the caller believe something was switched off
-        return RESPSerializer.error(
-            "ERR no source instrument to switch off "
-            "(only drivers declared as sources are)")
-    failed = await registry.safe_sources(session_id)
-    for name, _ in failed:
-        await publish_instrument_event("FAULT", name,
-                                       reason="safe_state_failed")
-    if failed:
-        return _state_error(FaultError(
-            "not safe: " + "; ".join(error for _, error in failed)))
-    return RESPSerializer.simple_string("OK")
-
-
-async def handle_bench_clear(args: list[str], context: dict = None) -> bytes:
-    """Handle BCLEAR — "I have seen the trip, go on".
-
-    Reopens the instrument commands of the session and arms its guards again.
-    """
-    if args:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'BCLEAR' command")
-
-    from .watch import get_watch_manager
-    get_watch_manager().clear(_session_id(context))
-    return RESPSerializer.simple_string("OK")
 
 
 async def handle_unwatch(args: list[str], context: dict = None) -> bytes:
@@ -813,34 +934,25 @@ async def handle_unwatch(args: list[str], context: dict = None) -> bytes:
             "wrong number of arguments for 'IUNWATCH' command")
 
     from .watch import get_watch_manager
-    from .store import get_store
     wm = get_watch_manager()
     store = get_store()
     registry = get_registry()
-    session_id = _session_id(context)
 
-    # IUNWATCH ALL — stop all watches on instruments owned by this session
-    if args[0].upper() == "ALL":
-        for inst_name in registry.list_instruments():
-            inst = registry.get(inst_name)
-            if inst.lock_owner == session_id:
-                wm.stop_instrument(inst_name)
-                store.invalidate_meas(inst_name)
-        return RESPSerializer.simple_string("OK")
-
-    name = args[0]
-
-    # A guard is stopped only by the session that owns the instrument
     try:
-        inst = registry.get(name)
-        _require_lock(inst, name, session_id)
-    except (IdleError, LockedError, DriverError) as e:
+        _require_bench(context)
+        if args[0].upper() == "ALL":
+            names = registry.list_instruments()
+        else:
+            registry.get(args[0])
+            names = [args[0]]
+    except _REFUSALS as e:
         return _state_error(e)
 
-    # IUNWATCH name ALL
-    if len(args) >= 2 and args[1].upper() == "ALL":
-        wm.stop_instrument(name)
-        store.invalidate_meas(name)
+    # IUNWATCH ALL, IUNWATCH name ALL
+    if args[0].upper() == "ALL" or (len(args) >= 2 and args[1].upper() == "ALL"):
+        for name in names:
+            wm.stop_instrument(name)
+            store.invalidate_meas(name)
         return RESPSerializer.simple_string("OK")
 
     # IUNWATCH name resource
@@ -848,7 +960,7 @@ async def handle_unwatch(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IUNWATCH' command")
 
-    resource = args[1]
+    name, resource = args[0], args[1]
     if not wm.stop(name, resource):
         return RESPSerializer.error("ERR watch not found")
 
@@ -856,7 +968,6 @@ async def handle_unwatch(args: list[str], context: dict = None) -> bytes:
     meas = store.get_meas(name, resource)
     if meas is not None:
         store.write_meas(name, resource, meas.value, "STALE")
-        from .events import publish_meas_event
         await publish_meas_event(name, resource, meas.value, meas.ts, "STALE")
 
     return RESPSerializer.simple_string("OK")
@@ -870,66 +981,8 @@ async def handle_watches(args: list[str], context: dict = None) -> bytes:
     return RESPSerializer.array(watches)
 
 
-async def handle_bench(args: list[str], context: dict = None) -> bytes:
-    """Handle BENCH — operational view of all instruments.
-
-    Returns array of strings, one per instrument:
-      "name STATE owner=N watches=N health=Ns"
-    """
-    from .watch import get_watch_manager
-    registry = get_registry()
-    wm = get_watch_manager()
-    lines = []
-    for name in registry.list_instruments():
-        inst = registry.get(name)
-        owner = str(inst.lock_owner) if inst.lock_owner is not None else "-"
-        watches = len(wm._watches.get(name, {}))
-        health = (f"{int(inst.health_interval)}s"
-                  if inst.health_interval else "off")
-        lines.append(
-            f"{name} {inst.state.name} owner={owner} "
-            f"watches={watches} health={health}"
-        )
-    return RESPSerializer.array(lines)
-
-
-async def handle_instrument_reset(args: list[str], context: dict = None) -> bytes:
-    """Handle INSTRUMENT.RESET name."""
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'IRESET' command")
-
-    registry = get_registry()
-    try:
-        inst = registry.get(args[0])
-        _require_lock(inst, args[0], _session_id(context))
-        await registry.reset(args[0])
-        await publish_instrument_event("RESET", args[0])
-        return RESPSerializer.simple_string("OK")
-    except (IdleError, LockedError, FaultError, DriverError) as e:
-        return _state_error(e)
-
-
-async def handle_align(args: list[str], context: dict = None) -> bytes:
-    """Handle ALIGN instrument [instrument ...]."""
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'IALIGN' command")
-
-    registry = get_registry()
-    session_id = _session_id(context)
-    try:
-        for name in args:               # check every instrument before touching any
-            _require_lock(registry.get(name), name, session_id)
-        for name in args:
-            await registry.align(name)
-        return RESPSerializer.simple_string("OK")
-    except (IdleError, LockedError, FaultError, DriverError) as e:
-        return _state_error(e)
-
-
 async def handle_driver_list(args: list[str], context: dict = None) -> bytes:
-    """Handle DRIVER.LIST (list registered driver modules)."""
+    """Handle DRIVER LIST (list registered driver modules)."""
     registry = get_registry()
     drivers = registry.list_drivers()
     return RESPSerializer.array(drivers)
@@ -949,8 +1002,6 @@ def _state_error(exc: Exception) -> bytes:
     """Convert state exception to RESP error with proper prefix."""
     if isinstance(exc, IdleError):
         return f"-IDLE {exc}\r\n".encode()
-    if isinstance(exc, NotInitError):
-        return f"-NOTINIT {exc}\r\n".encode()
     if isinstance(exc, LockedError):
         return f"-LOCKED {exc}\r\n".encode()
     if isinstance(exc, FaultError):
@@ -958,143 +1009,6 @@ def _state_error(exc: Exception) -> bytes:
     if isinstance(exc, DriverError):
         return f"-DRIVER {exc}\r\n".encode()
     return RESPSerializer.error(str(exc))
-
-
-# Lock Command Handlers (spec §6.5)
-
-async def handle_lock(args: list[str], context: dict = None) -> bytes:
-    """Handle LOCK instrument [instrument ...]. Atomic all-or-nothing."""
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'ILOCK' command")
-
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
-
-    registry = get_registry()
-
-    # Pre-validate: all instruments must exist and be lockable
-    instruments = []
-    for name in args:
-        try:
-            inst = registry.get(name)
-        except DriverError as e:
-            return _state_error(e)
-        # Lockable: no owner, or already owned by this session
-        if inst.lock_owner is not None and inst.lock_owner != session_id:
-            return f"-LOCKED {name} owned by session {inst.lock_owner}\r\n".encode()
-        instruments.append(inst)
-
-    # All validated — acquire locks atomically
-    for inst in instruments:
-        if inst.lock_owner == session_id:
-            continue  # already locked by this session
-        # A faulted instrument without owner keeps its state: the new owner
-        # recovers it with IRESET
-        if inst.state == InstrumentState.IDLE:
-            inst.state = InstrumentState.LOCKED
-        inst.lock_owner = session_id
-
-    # Publish lock events
-    for inst in instruments:
-        await publish_lock_event("acquired", inst.name, session_id)
-
-    return RESPSerializer.simple_string("OK")
-
-
-async def _unlock_with_meas(name: str, session_id: int, registry, store):
-    """Unlock instrument, stop watches, invalidate MEAS, publish events.
-
-    If safe_state() fails, registry.unlock() raises FaultError and keeps the
-    lock: watches and MEAS are left as they are (the instrument is FAULT, so
-    the guards are paused) and the owner can IRESET and unlock again.
-    """
-    from .watch import get_watch_manager
-    try:
-        registry.unlock(name, session_id)
-    except FaultError:
-        await publish_instrument_event("FAULT", name,
-                                       reason="safe_state_failed")
-        raise
-    get_watch_manager().stop_instrument(name)
-    # Invalidate MEAS for this instrument and publish events
-    invalidated = store.invalidate_meas(name)
-    for inst_name, resource, meas in invalidated:
-        await publish_meas_event(inst_name, resource, meas.value, meas.ts, meas.status)
-    # Publish lock release event
-    await publish_lock_event("released", name, session_id)
-
-
-async def handle_unlock(args: list[str], context: dict = None) -> bytes:
-    """Handle UNLOCK instrument [instrument ...] and UNLOCK ALL."""
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
-
-    registry = get_registry()
-    store = get_store()
-
-    # UNLOCK ALL
-    if args and args[0].upper() == "ALL":
-        failed = []
-        for name in registry.list_instruments():
-            inst = registry.get(name)
-            if inst.lock_owner == session_id:
-                try:
-                    await _unlock_with_meas(name, session_id, registry, store)
-                except FaultError as e:
-                    logger.error(f"IUNLOCK ALL: {e}")
-                    failed.append(name)
-                except Exception as e:
-                    logger.error(f"IUNLOCK ALL: failed to unlock {name}: {e}")
-        if failed:
-            return _state_error(FaultError(
-                f"{' '.join(failed)} safe_state failed; lock kept, requires IRESET"))
-        return RESPSerializer.simple_string("OK")
-
-    # UNLOCK instrument [instrument ...]
-    if len(args) < 1:
-        return RESPSerializer.error(
-            "wrong number of arguments for 'IUNLOCK' command")
-
-    names = list(dict.fromkeys(args))          # each instrument once, order kept
-
-    # Check every instrument before touching any: a wrong name must not leave
-    # the list half released
-    try:
-        for name in names:
-            _require_lock(registry.get(name), name, session_id)
-    except (IdleError, LockedError, DriverError) as e:
-        return _state_error(e)
-
-    # Every instrument gets its safe_state(): a failure on one must not leave
-    # the others powered and locked
-    failed: list[tuple[str, FaultError]] = []
-    for name in names:
-        try:
-            await _unlock_with_meas(name, session_id, registry, store)
-        except FaultError as e:
-            logger.error(f"IUNLOCK: {e}")
-            failed.append((name, e))
-    if len(failed) == 1:
-        return _state_error(failed[0][1])
-    if failed:
-        return _state_error(FaultError(
-            f"{' '.join(n for n, _ in failed)} safe_state failed; "
-            f"lock kept, requires IRESET"))
-    return RESPSerializer.simple_string("OK")
-
-
-async def handle_locks(args: list[str], context: dict = None) -> bytes:
-    """Handle LOCKS — list all current locks."""
-    registry = get_registry()
-    result = []
-    for name in registry.list_instruments():
-        inst = registry.get(name)
-        if inst.lock_owner is not None:
-            result.append(f"{name}:session:{inst.lock_owner}")
-    return RESPSerializer.array(result)
 
 
 # Resource Command Handlers (spec §6.4)
@@ -1121,9 +1035,6 @@ async def handle_read(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IREAD' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     # Detect MEAS flag (last arg, case-insensitive)
     meas_flag = False
@@ -1150,13 +1061,12 @@ async def handle_read(args: list[str], context: dict = None) -> bytes:
 
     registry = get_registry()
     try:
-        inst = registry.get(inst_name)
-        _require_lock(inst, inst_name, session_id)
+        _require_bench(context)
         result = await registry.read(inst_name, resource)
         if meas_flag:
             await _write_meas(inst_name, resource, result, None)
         return RESPSerializer.bulk_string(result)
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         if meas_flag and not isinstance(e, (IdleError, LockedError)):
             await _write_meas(inst_name, resource, None, e)
         return _state_error(e)
@@ -1168,9 +1078,6 @@ async def handle_write(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IWRITE' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     # Accept both "instrument:resource value" and "instrument resource value"
     if ":" in args[0]:
@@ -1187,11 +1094,10 @@ async def handle_write(args: list[str], context: dict = None) -> bytes:
 
     registry = get_registry()
     try:
-        inst = registry.get(inst_name)
-        _require_lock(inst, inst_name, session_id)
+        _require_bench(context)
         await registry.write(inst_name, resource, value)
         return RESPSerializer.simple_string("OK")
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
@@ -1201,20 +1107,16 @@ async def handle_raw(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IRAW' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     inst_name = args[0]
     command_str = " ".join(args[1:])
 
     registry = get_registry()
     try:
-        inst = registry.get(inst_name)
-        _require_lock(inst, inst_name, session_id)
+        _require_bench(context)
         result = await registry.passthrough(inst_name, command_str)
         return RESPSerializer.bulk_string(result)
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
@@ -1230,9 +1132,6 @@ async def handle_readmulti(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'IMREAD' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     registry = get_registry()
 
@@ -1244,9 +1143,9 @@ async def handle_readmulti(args: list[str], context: dict = None) -> bytes:
         except ValueError as e:
             return RESPSerializer.error(str(e))
         try:
-            inst = registry.get(inst_name)
-            _require_lock(inst, inst_name, session_id)
-        except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+            _require_bench(context)
+            registry.get(inst_name)
+        except _REFUSALS as e:
             return _state_error(e)
         targets.append((inst_name, resource))
 
@@ -1263,7 +1162,7 @@ async def handle_readmulti(args: list[str], context: dict = None) -> bytes:
     for r in results:
         if isinstance(r, Exception):
             return _state_error(r) if isinstance(
-                r, (IdleError, NotInitError, LockedError, FaultError, DriverError)
+                r, _REFUSALS
             ) else RESPSerializer.error(str(r))
 
     return RESPSerializer.array(list(results))
@@ -1284,9 +1183,6 @@ async def handle_save(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'ISAVE' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     inst_name = args[0]
     target = args[1]
@@ -1294,11 +1190,10 @@ async def handle_save(args: list[str], context: dict = None) -> bytes:
 
     registry = get_registry()
     try:
-        inst = registry.get(inst_name)
-        _require_lock(inst, inst_name, session_id)
+        _require_bench(context)
         result = await registry.save(inst_name, target, file_path)
         return RESPSerializer.bulk_string(result)
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
@@ -1316,9 +1211,6 @@ async def handle_load(args: list[str], context: dict = None) -> bytes:
         return RESPSerializer.error(
             "wrong number of arguments for 'ILOAD' command")
 
-    session_id = _session_id(context)
-    if session_id is None:
-        return RESPSerializer.error("no session context")
 
     inst_name = args[0]
     target = args[1]
@@ -1326,11 +1218,10 @@ async def handle_load(args: list[str], context: dict = None) -> bytes:
 
     registry = get_registry()
     try:
-        inst = registry.get(inst_name)
-        _require_lock(inst, inst_name, session_id)
+        _require_bench(context)
         result = await registry.load(inst_name, target, file_path)
         return RESPSerializer.bulk_string(result)
-    except (IdleError, NotInitError, LockedError, FaultError, DriverError) as e:
+    except _REFUSALS as e:
         return _state_error(e)
 
 
@@ -1399,23 +1290,14 @@ async def handle_info(args: list[str], context: dict = None) -> bytes:
         lines.append("# Instruments")
         instruments = registry.list_instruments()
         lines.append(f"instrument_count:{len(instruments)}")
-        locked = ready = fault = unresponsive = total_calls = total_errors = 0
+        fault = total_calls = total_errors = 0
         for name in instruments:
             inst = registry.get(name)
-            if inst.state == InstrumentState.LOCKED:
-                locked += 1
-            elif inst.state == InstrumentState.READY:
-                ready += 1
-            elif inst.state == InstrumentState.FAULT:
+            if inst.state == InstrumentState.FAULT:
                 fault += 1
-            elif inst.state == InstrumentState.UNRESPONSIVE:
-                unresponsive += 1
             total_calls += inst.total_calls
             total_errors += inst.total_errors
-        lines.append(f"locked_count:{locked}")
-        lines.append(f"ready_count:{ready}")
         lines.append(f"fault_count:{fault}")
-        lines.append(f"unresponsive_count:{unresponsive}")
         lines.append(f"total_driver_calls:{total_calls}")
         lines.append(f"total_driver_errors:{total_errors}")
 
@@ -1428,9 +1310,8 @@ async def handle_info(args: list[str], context: dict = None) -> bytes:
         fault_names = []
         for name in instruments:
             inst = registry.get(name)
-            if inst.state in (
-                    InstrumentState.FAULT, InstrumentState.UNRESPONSIVE):
-                fault_names.append(f"{name}:{inst.state.value}")
+            if inst.state == InstrumentState.FAULT:
+                fault_names.append(name)
         if server:
             uptime = time.time() - server.start_time
             lines.append(f"uptime_seconds:{uptime:.0f}")
@@ -1492,6 +1373,36 @@ async def handle_clientname(args: list[str], context: dict = None) -> bytes:
 
     # Set name
     handler.name = args[0]
+    return RESPSerializer.simple_string("OK")
+
+
+async def handle_shutdown(args: list[str], context: dict = None) -> bytes:
+    """Handle SHUTDOWN — stop the server (TCSeq closing the TestCore it started).
+
+    The controller may do it, and so may anyone while the bench is free: an
+    observer cannot stop the run of another program. The controller loses the
+    bench first, as on every other cause (cause "shutdown"). The server stops
+    after this reply has been written (ClientHandler._process_message).
+    """
+    if args:
+        return RESPSerializer.error(
+            "wrong number of arguments for 'SHUTDOWN' command")
+    owner = get_registry().bench.owner
+    failed = []
+    if owner is not None:
+        try:
+            _require_bench(context)
+        except _REFUSALS as e:
+            return _state_error(e)
+        failed = await release_bench("shutdown")
+
+    client_handler = (context or {}).get("client_handler")
+    if client_handler is not None:
+        client_handler._pending_shutdown = True
+    if failed:
+        return _state_error(FaultError(
+            "bench released, NOT safe: "
+            + "; ".join(error for _, error in failed)))
     return RESPSerializer.simple_string("OK")
 
 
@@ -1668,79 +1579,6 @@ async def handle_journal(args: list[str], context: dict = None) -> bytes:
     return RESPSerializer.array([e.to_str() for e in entries])
 
 
-# -- DUMP command (spec §6.1) --
-
-async def handle_dump(args: list[str], context: dict = None) -> bytes:
-    """Handle DUMP — JSON snapshot of server state.
-
-    Returns JSON with sections: kv, instruments, locks, sessions.
-    Not available in monitor or subscriber mode.
-    """
-    client_handler = (context or {}).get("client_handler")
-
-    # Block monitor/subscriber
-    if client_handler is not None:
-        if getattr(client_handler, "monitoring", False):
-            return RESPSerializer.error(
-                "cannot DUMP while in monitor mode")
-        if getattr(client_handler, "subscribing", False):
-            return RESPSerializer.error(
-                "cannot DUMP while in subscriber mode")
-
-    from .server import get_server
-
-    store = get_store()
-    registry = get_registry()
-    server = get_server()
-
-    # KV store (client keys only)
-    kv = {}
-    for k, v in store._data.items():
-        if not store._is_reserved(k):
-            kv[k] = v
-
-    # Instruments
-    instruments = {}
-    for name in registry.list_instruments():
-        inst = registry.get(name)
-        instruments[name] = {
-            "state": inst.state.value,
-            "driver": type(inst.driver).__name__ if inst.driver else None,
-            "lock_owner": inst.lock_owner,
-            "total_calls": inst.total_calls,
-            "total_errors": inst.total_errors,
-        }
-
-    # Locks
-    locks = {}
-    for name in registry.list_instruments():
-        inst = registry.get(name)
-        if inst.lock_owner is not None:
-            locks[name] = inst.lock_owner
-
-    # Sessions
-    sessions = []
-    if server:
-        for ch in server.client_handlers.values():
-            sessions.append({
-                "id": ch.client_id,
-                "name": getattr(ch, "name", None) or "",
-                "address": getattr(ch, "address", ""),
-                "cmd_count": getattr(ch, "cmd_count", 0),
-            })
-
-    dump = {
-        "version": VERSION,
-        "timestamp": time.time(),
-        "kv": kv,
-        "instruments": instruments,
-        "locks": locks,
-        "sessions": sessions,
-    }
-
-    return RESPSerializer.bulk_string(json.dumps(dump, indent=2))
-
-
 # -- KGETALL command --
 
 async def handle_getall(args: list[str], context: dict = None) -> bytes:
@@ -1818,6 +1656,7 @@ dispatcher = CommandDispatcher()
 
 # Register server commands (no prefix — subcommands for CLIENT/COMMAND/DRIVER)
 dispatcher.register("PING", handle_ping)
+dispatcher.register("SHUTDOWN", handle_shutdown)
 dispatcher.register("COMMAND LIST", handle_command)
 dispatcher.register("INFO", handle_info)
 dispatcher.register("TIME", handle_time)
@@ -1827,7 +1666,6 @@ dispatcher.register("CLIENT NAME", handle_clientname)
 dispatcher.register("MONITOR", handle_monitor)
 dispatcher.register("SUBSCRIBE", handle_subscribe)
 dispatcher.register("UNSUBSCRIBE", handle_unsubscribe)
-dispatcher.register("DUMP", handle_dump)
 dispatcher.register("JOURNAL", handle_journal)
 
 # Register KV commands (spec §6.2) — K prefix
@@ -1842,29 +1680,26 @@ dispatcher.register("KDBSIZE", handle_dbsize)
 dispatcher.register("KFLUSH", handle_flushdb)
 dispatcher.register("KGETALL", handle_getall)
 
-# Register instrument commands (spec §6.3) — I prefix
+# Register bench commands — B prefix
+dispatcher.register("BINFO", handle_bench_info)
+dispatcher.register("BTAKE", handle_bench_take)
+dispatcher.register("BRELEASE", handle_bench_release)
+dispatcher.register("BSAFE", handle_bench_safe)
+dispatcher.register("BCLEAR", handle_bench_clear)
+
+# Register instrument commands — I prefix
 dispatcher.register("IADD", handle_instrument_add)
 dispatcher.register("IREMOVE", handle_instrument_remove)
 dispatcher.register("IINIT", handle_instrument_init)
-dispatcher.register("IINFO", handle_instrument_info)
+dispatcher.register("IRECONNECT", handle_instrument_reconnect)
+dispatcher.register("ISAFE", handle_instrument_safe)
 dispatcher.register("ILIST", handle_instrument_list)
 dispatcher.register("IRESOURCES", handle_instrument_resources)
-dispatcher.register("IPING", handle_instrument_ping)
 dispatcher.register("IWAIT", handle_instrument_wait)
 dispatcher.register("IWATCH", handle_watch)
 dispatcher.register("IUNWATCH", handle_unwatch)
 dispatcher.register("IWATCHES", handle_watches)
-dispatcher.register("ISAFE", handle_instrument_safe)
-dispatcher.register("BSAFE", handle_bench_safe)
-dispatcher.register("BCLEAR", handle_bench_clear)
-dispatcher.register("IRESET", handle_instrument_reset)
-dispatcher.register("IALIGN", handle_align)
 dispatcher.register("DRIVER LIST", handle_driver_list)
-
-# Register lock commands (spec §6.5) — I prefix
-dispatcher.register("ILOCK", handle_lock)
-dispatcher.register("IUNLOCK", handle_unlock)
-dispatcher.register("ILOCKED", handle_locks)
 
 # Register resource commands (spec §6.4) — I prefix
 dispatcher.register("IREAD", handle_read)
@@ -1873,10 +1708,6 @@ dispatcher.register("IRAW", handle_raw)
 dispatcher.register("IMREAD", handle_readmulti)
 dispatcher.register("ILOAD", handle_load)
 dispatcher.register("ISAVE", handle_save)
-
-
-# Register introspection commands
-dispatcher.register("BENCH", handle_bench)
 
 # Register MEAS commands
 dispatcher.register("MGET", handle_meas_get)

@@ -2,15 +2,14 @@
 # Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
 # See LICENSE file for details.
 
-"""Tests for Instrument Commands (spec §6.3)."""
+"""Tests for the instrument commands: IADD, IREMOVE, IINIT, ILIST, IRESOURCES,
+IWAIT, DRIVER LIST. Who may send them is in test_bench.py."""
 
-import json
 import pytest
 from testcore.commands import (
     handle_instrument_add, handle_instrument_remove, handle_instrument_init,
-    handle_instrument_info, handle_instrument_list, handle_instrument_resources,
-    handle_instrument_ping, handle_instrument_wait, handle_instrument_reset,
-    handle_align, handle_driver_list
+    handle_instrument_list, handle_instrument_resources,
+    handle_instrument_wait, handle_driver_list
 )
 from testcore.instruments import get_registry, InstrumentState
 from testcore.protocol import RESPParser
@@ -19,56 +18,97 @@ from testcore.protocol import RESPParser
 DRYRUN_PATH = "dryrun"
 
 SESSION_1 = 1
-CTX = {"session_id": SESSION_1}   # the lock owner: lifecycle commands require it
+CTX = {"session_id": SESSION_1}   # the controller
 
 
 @pytest.fixture(autouse=True)
-def reset_registry():
-    """Reset instrument registry before each test."""
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
+def controller():
+    """Session 1 holds the bench."""
+    get_registry().take(SESSION_1)
 
 
-async def add_and_lock(name, resources=None):
-    """Helper: add instrument via registry and lock it for SESSION_1."""
-    registry = get_registry()
+def add(name, resources=None):
+    """Helper: add a dry-run instrument to the bench."""
     config = {"resources": resources} if resources else None
-    registry.add(name, DRYRUN_PATH, config=config)
-    registry.lock(name, SESSION_1)
+    return get_registry().add(name, DRYRUN_PATH, config=config)
+
+
+def parse(response):
+    return RESPParser().feed(response)[0]
 
 
 class TestInstrumentAddCommand:
-    """Tests for IADD command. State → IDLE."""
+    """Tests for IADD command."""
 
     @pytest.mark.asyncio
     async def test_add_basic(self):
-        response = await handle_instrument_add(["vsg", DRYRUN_PATH])
+        response = await handle_instrument_add(["vsg", DRYRUN_PATH], CTX)
         assert response == b'+OK\r\n'
         inst = get_registry().get("vsg")
-        assert inst.state == InstrumentState.IDLE
-
-    @pytest.mark.asyncio
-    async def test_add_no_config(self):
-        response = await handle_instrument_add(["vsg", DRYRUN_PATH])
-        assert response == b'+OK\r\n'
+        assert inst.state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_add_duplicate_error(self):
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_add(["vsg", DRYRUN_PATH])
-        assert response.startswith(b'-')
+        await handle_instrument_add(["vsg", DRYRUN_PATH], CTX)
+        response = await handle_instrument_add(["vsg", DRYRUN_PATH], CTX)
+        assert response.startswith(b'-DRIVER')
         assert b'already exists' in response
 
     @pytest.mark.asyncio
+    async def test_add_unknown_driver(self):
+        response = await handle_instrument_add(["vsg", "no_such_driver"], CTX)
+        assert response.startswith(b'-DRIVER')
+        assert get_registry().list_instruments() == []
+
+    @pytest.mark.asyncio
     async def test_add_wrong_args(self):
-        response = await handle_instrument_add(["vsg"])
+        response = await handle_instrument_add(["vsg"], CTX)
         assert response.startswith(b'-ERR')
+
+    @pytest.mark.asyncio
+    async def test_add_name_with_space_refused(self):
+        response = await handle_instrument_add(["my vsg", DRYRUN_PATH], CTX)
+        assert response.startswith(b'-ERR')
+
+    @pytest.mark.asyncio
+    async def test_add_two_addresses_refused(self):
+        response = await handle_instrument_add(
+            ["vsg", DRYRUN_PATH, "COM1", "COM2"], CTX)
+        assert response.startswith(b'-ERR')
+
+
+    @pytest.mark.asyncio
+    async def test_options_reach_the_driver(self, tmp_path):
+        """key=value options are the driver's settings too, not only the
+        transport's: an instrument without an address can still be told
+        what it is (decided on 2026-12-18)."""
+        drv = tmp_path / "recording_driver.py"
+        drv.write_text(
+            "from testcore.drivers.dryrun import DryRunDriver\n"
+            "class Recording(DryRunDriver):\n"
+            "    def connect(self, config):\n"
+            "        super().connect(config)\n"
+            "        self.seen = dict(config)\n",
+            encoding="utf-8")
+        resp = await handle_instrument_add(
+            ["pm1", str(drv), "role=pm1", "gain=2.5"], CTX)
+        assert resp == b"+OK\r\n"
+        seen = get_registry().get("pm1").driver.seen
+        assert seen["role"] == "pm1"
+        assert seen["gain"] == 2.5
+
+
+    @pytest.mark.asyncio
+    async def test_a_file_with_two_driver_classes_is_refused(self, tmp_path):
+        """Which one would be the driver is not something to guess."""
+        drv = tmp_path / "two.py"
+        drv.write_text(
+            "from testcore.drivers.dryrun import DryRunDriver\n"
+            "class A(DryRunDriver): pass\n"
+            "class B(DryRunDriver): pass\n", encoding="utf-8")
+        resp = await handle_instrument_add(["x", str(drv)], CTX)
+        assert resp.startswith(b"-DRIVER more than one driver class defined")
+        assert b"A, B" in resp
 
 
 class TestInstrumentRemoveCommand:
@@ -76,43 +116,59 @@ class TestInstrumentRemoveCommand:
 
     @pytest.mark.asyncio
     async def test_remove_basic(self):
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_remove(["vsg"])
+        add("vsg")
+        response = await handle_instrument_remove(["vsg"], CTX)
         assert response == b'+OK\r\n'
+        assert get_registry().list_instruments() == []
 
     @pytest.mark.asyncio
     async def test_remove_nonexistent(self):
-        response = await handle_instrument_remove(["missing"])
-        assert response.startswith(b'-')
+        response = await handle_instrument_remove(["missing"], CTX)
+        assert response.startswith(b'-DRIVER')
+
+    @pytest.mark.asyncio
+    async def test_remove_wrong_args(self):
+        assert (await handle_instrument_remove([], CTX)).startswith(b'-ERR')
 
 
 class TestInstrumentInitCommand:
-    """Tests for IINIT command. Requires LOCKED state."""
+    """Tests for IINIT command."""
 
     @pytest.mark.asyncio
     async def test_init_basic(self):
-        await add_and_lock("vsg", ["FREQ", "POWER"])
+        inst = add("vsg", ["FREQ", "POWER"])
         response = await handle_instrument_init(["vsg"], CTX)
         assert response == b'+OK\r\n'
-
-        inst = get_registry().get("vsg")
-        assert inst.state == InstrumentState.READY
+        assert inst.state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_init_with_config_file(self, tmp_path):
         config_file = tmp_path / "test.cfg"
         config_file.write_text("test config")
 
-        await add_and_lock("vsg", ["FREQ"])
+        add("vsg", ["FREQ"])
         response = await handle_instrument_init(["vsg", str(config_file)], CTX)
         assert response == b'+OK\r\n'
 
     @pytest.mark.asyncio
-    async def test_init_on_idle_returns_error(self):
-        """INIT on IDLE instrument returns -IDLE error."""
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
+    async def test_init_with_selftest(self):
+        inst = add("vsg", ["FREQ"])
+        seen = []
+        inst.driver.init = lambda selftest=False: seen.append(selftest)
+        assert await handle_instrument_init(["vsg", "TST"], CTX) == b'+OK\r\n'
+        assert seen == [True]
+
+    @pytest.mark.asyncio
+    async def test_init_on_fault_returns_error(self):
+        inst = add("vsg", ["FREQ"])
+        get_registry()._fault(inst, "no answer")
         response = await handle_instrument_init(["vsg"], CTX)
-        assert b'-IDLE' in response
+        assert response.startswith(b'-FAULT')
+
+    @pytest.mark.asyncio
+    async def test_init_nonexistent(self):
+        response = await handle_instrument_init(["missing"], CTX)
+        assert response.startswith(b'-DRIVER')
 
     @pytest.mark.asyncio
     async def test_init_wrong_args(self):
@@ -120,267 +176,99 @@ class TestInstrumentInitCommand:
         assert response.startswith(b'-ERR')
 
 
-class TestInstrumentInfoCommand:
-    """Tests for IINFO command."""
-
-    @pytest.mark.asyncio
-    async def test_info_basic(self):
-        await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"], CTX)
-        response = await handle_instrument_info(["vsg"])
-
-        parser = RESPParser()
-        messages = parser.feed(response)
-        result = messages[0]
-
-        assert "name:vsg" in result
-        assert "state:READY" in result
-        assert "vendor:TestCore" in result
-
-    @pytest.mark.asyncio
-    async def test_info_idle_state(self):
-        """INFO shows IDLE state before lock."""
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_info(["vsg"])
-
-        parser = RESPParser()
-        messages = parser.feed(response)
-        result = messages[0]
-        assert "state:IDLE" in result
-
-    @pytest.mark.asyncio
-    async def test_info_nonexistent(self):
-        response = await handle_instrument_info(["missing"])
-        assert response.startswith(b'-')
-
-
 class TestInstrumentListCommand:
     """Tests for ILIST command."""
 
     @pytest.mark.asyncio
     async def test_list_empty(self):
-        response = await handle_instrument_list([])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        assert messages[0] == []
+        assert parse(await handle_instrument_list([])) == []
 
     @pytest.mark.asyncio
     async def test_list_with_instruments(self):
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        await handle_instrument_add(["sa", DRYRUN_PATH])
-
-        response = await handle_instrument_list([])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        assert set(messages[0]) == {"sa", "vsg"}
+        add("vsg")
+        add("sa")
+        assert set(parse(await handle_instrument_list([]))) == {"sa", "vsg"}
 
 
 class TestInstrumentResourcesCommand:
-    """Tests for IRESOURCES command."""
+    """Tests for IRESOURCES command: answered without asking the instrument."""
 
     @pytest.mark.asyncio
-    async def test_resources_after_init(self):
-        await add_and_lock("vsg", ["FREQ", "POWER"])
-        await handle_instrument_init(["vsg"], CTX)
-
+    async def test_resources_known_from_add(self):
+        add("vsg", ["FREQ", "POWER"])
         response = await handle_instrument_resources(["vsg"])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        assert set(messages[0]) == {"FREQ", "POWER"}
+        assert parse(response) == ["FREQ", "POWER"]
 
     @pytest.mark.asyncio
-    async def test_resources_before_init(self):
-        """IRESOURCES calls discover() directly even on IDLE."""
-        registry = get_registry()
-        registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-
-        response = await handle_instrument_resources(["vsg"])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        assert messages[0] == ["FREQ"]
-
-
-class TestInstrumentResetCommand:
-    """Tests for IRESET command. FAULT → LOCKED."""
-
-    @pytest.mark.asyncio
-    async def test_reset_from_fault(self):
-        await add_and_lock("vsg", ["FREQ"])
-        inst = get_registry().get("vsg")
-        inst.state = InstrumentState.FAULT
-
-        response = await handle_instrument_reset(["vsg"], CTX)
-        assert response == b'+OK\r\n'
-        assert inst.state == InstrumentState.LOCKED
-        assert inst.lock_owner == SESSION_1
-
-    @pytest.mark.asyncio
-    async def test_reset_from_ready_error(self):
-        await add_and_lock("vsg", ["FREQ"])
+    async def test_resources_refreshed_by_init(self):
+        inst = add("vsg", ["FREQ"])
+        inst.driver.discover = lambda: ["FREQ", "OPTION_B"]
         await handle_instrument_init(["vsg"], CTX)
+        assert parse(await handle_instrument_resources(["vsg"])) == \
+            ["FREQ", "OPTION_B"]
 
-        response = await handle_instrument_reset(["vsg"], CTX)
+    @pytest.mark.asyncio
+    async def test_resources_does_not_call_the_driver(self):
+        inst = add("vsg", ["FREQ"])
+
+        def forbidden():
+            raise AssertionError("IRESOURCES asked the instrument")
+        inst.driver.discover = forbidden
+        assert parse(await handle_instrument_resources(["vsg"])) == ["FREQ"]
+
+    @pytest.mark.asyncio
+    async def test_resources_on_fault_still_answers(self):
+        inst = add("vsg", ["FREQ"])
+        get_registry()._fault(inst, "no answer")
+        assert parse(await handle_instrument_resources(["vsg"])) == ["FREQ"]
+
+    @pytest.mark.asyncio
+    async def test_resources_nonexistent(self):
+        response = await handle_instrument_resources(["missing"])
         assert response.startswith(b'-')
 
-
-class TestAlignCommand:
-    """Tests for IALIGN command. Requires LOCKED state."""
-
     @pytest.mark.asyncio
-    async def test_align_basic(self):
-        await add_and_lock("vsg", ["FREQ"])
-        response = await handle_align(["vsg"], CTX)
-        assert response == b'+OK\r\n'
-
-        inst = get_registry().get("vsg")
-        assert inst.state == InstrumentState.READY
-
-    @pytest.mark.asyncio
-    async def test_align_on_idle_returns_error(self):
-        """ALIGN on IDLE returns -IDLE error."""
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_align(["vsg"], CTX)
-        assert b'-IDLE' in response
-
-    @pytest.mark.asyncio
-    async def test_align_multiple(self):
-        await add_and_lock("vsg", ["FREQ"])
-        await add_and_lock("sa", ["SPAN"])
-
-        response = await handle_align(["vsg", "sa"], CTX)
-        assert response == b'+OK\r\n'
-
-        registry = get_registry()
-        assert registry.get("vsg").state == InstrumentState.READY
-        assert registry.get("sa").state == InstrumentState.READY
-
-    @pytest.mark.asyncio
-    async def test_align_wrong_args(self):
-        response = await handle_align([], CTX)
+    async def test_resources_wrong_args(self):
+        response = await handle_instrument_resources([])
         assert response.startswith(b'-ERR')
 
 
 class TestDriverListCommand:
-    """Tests for IDRIVERS command."""
+    """Tests for DRIVER LIST command."""
+
+    @pytest.mark.asyncio
+    async def test_driver_list_empty(self):
+        assert parse(await handle_driver_list([])) == []
 
     @pytest.mark.asyncio
     async def test_driver_list(self):
-        await handle_instrument_add(["pm1", DRYRUN_PATH])
-        await handle_instrument_add(["pm2", DRYRUN_PATH])
-
-        response = await handle_driver_list([])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        assert len(messages[0]) == 1
-
-
-class TestInstrumentPingCommand:
-    """Tests for IPING command — connectivity check without lock."""
-
-    @pytest.mark.asyncio
-    async def test_ping_idle(self):
-        """IPING works on IDLE instrument (no lock needed)."""
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_ping(["vsg"])
-        parser = RESPParser()
-        messages = parser.feed(response)
-        # DryRun driver returns IDN string via passthrough
-        assert messages[0] is not None
-        assert isinstance(messages[0], str)
-
-    @pytest.mark.asyncio
-    async def test_ping_locked(self):
-        """IPING works on LOCKED instrument."""
-        await add_and_lock("vsg", ["FREQ"])
-        response = await handle_instrument_ping(["vsg"])
-        assert not response.startswith(b'-')
-
-    @pytest.mark.asyncio
-    async def test_ping_ready(self):
-        """IPING works on READY instrument."""
-        await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"], CTX)
-        response = await handle_instrument_ping(["vsg"])
-        assert not response.startswith(b'-')
-
-    @pytest.mark.asyncio
-    async def test_ping_fault(self):
-        """IPING on FAULT instrument returns error."""
-        await add_and_lock("vsg", ["FREQ"])
-        inst = get_registry().get("vsg")
-        inst.state = InstrumentState.FAULT
-        response = await handle_instrument_ping(["vsg"])
-        assert b'-FAULT' in response
-
-    @pytest.mark.asyncio
-    async def test_ping_nonexistent(self):
-        """IPING on unknown instrument returns error."""
-        response = await handle_instrument_ping(["nonexistent"])
-        assert response.startswith(b'-')
-
-    @pytest.mark.asyncio
-    async def test_ping_wrong_args(self):
-        """IPING with no args returns error."""
-        response = await handle_instrument_ping([])
-        assert response.startswith(b'-ERR')
+        add("pm1")
+        add("pm2")
+        assert len(parse(await handle_driver_list([]))) == 1
 
 
 class TestInstrumentWaitCommand:
-    """Tests for IWAIT command — wait for pending operations (*OPC?)."""
+    """Tests for IWAIT command."""
 
     @pytest.mark.asyncio
-    async def test_wait_ready(self):
-        """IWAIT works on READY instrument."""
-        await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"], CTX)
-        response = await handle_instrument_wait(
-            ["vsg"], {"session_id": SESSION_1})
+    async def test_wait(self):
+        add("vsg", ["FREQ"])
+        response = await handle_instrument_wait(["vsg"], CTX)
         assert response == b'+OK\r\n'
 
     @pytest.mark.asyncio
-    async def test_wait_on_idle_returns_error(self):
-        """IWAIT on IDLE instrument returns error."""
-        await handle_instrument_add(["vsg", DRYRUN_PATH])
-        response = await handle_instrument_wait(
-            ["vsg"], {"session_id": SESSION_1})
-        assert b'-IDLE' in response
-
-    @pytest.mark.asyncio
-    async def test_wait_on_locked_returns_error(self):
-        """IWAIT on LOCKED (not initialized) returns NOTINIT error."""
-        await add_and_lock("vsg", ["FREQ"])
-        response = await handle_instrument_wait(
-            ["vsg"], {"session_id": SESSION_1})
-        assert b'-NOTINIT' in response
-
-    @pytest.mark.asyncio
-    async def test_wait_wrong_owner_returns_error(self):
-        """IWAIT by non-owner returns LOCKED error."""
-        await add_and_lock("vsg", ["FREQ"])
-        await handle_instrument_init(["vsg"], CTX)
-        response = await handle_instrument_wait(
-            ["vsg"], {"session_id": 999})
-        assert b'-LOCKED' in response
-
-    @pytest.mark.asyncio
     async def test_wait_fault_returns_error(self):
-        """IWAIT on FAULT instrument returns error."""
-        await add_and_lock("vsg", ["FREQ"])
-        inst = get_registry().get("vsg")
-        inst.state = InstrumentState.FAULT
-        response = await handle_instrument_wait(
-            ["vsg"], {"session_id": SESSION_1})
-        assert b'-FAULT' in response
+        inst = add("vsg", ["FREQ"])
+        get_registry()._fault(inst, "no answer")
+        response = await handle_instrument_wait(["vsg"], CTX)
+        assert response.startswith(b'-FAULT')
 
     @pytest.mark.asyncio
     async def test_wait_nonexistent(self):
-        """IWAIT on unknown instrument returns error."""
-        response = await handle_instrument_wait(
-            ["nonexistent"], {"session_id": SESSION_1})
-        assert response.startswith(b'-')
+        response = await handle_instrument_wait(["nonexistent"], CTX)
+        assert response.startswith(b'-DRIVER')
 
     @pytest.mark.asyncio
     async def test_wait_wrong_args(self):
-        """IWAIT with no args returns error."""
-        response = await handle_instrument_wait([], {})
+        response = await handle_instrument_wait([], CTX)
         assert response.startswith(b'-ERR')

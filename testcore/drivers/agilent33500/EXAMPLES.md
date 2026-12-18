@@ -8,10 +8,13 @@ IADD takes the instrument address as the third argument.
 TestCore opens the connection (VISA, TCP, or serial) and passes it to the driver.
 
 ```
+BTAKE
 IADD awg agilent33500 TCPIP0::192.168.1.50::inst0::INSTR
-ILOCK awg
 IINIT awg
 ```
+
+`BTAKE` takes the bench: this connection is the controller. `IINIT` resets the generator
+(`*RST` + `*CLS`); it is optional.
 
 Supported address formats:
 - VISA: `TCPIP0::192.168.1.50::inst0::INSTR`, `GPIB0::5::INSTR`, `USB0::...::INSTR`
@@ -289,22 +292,24 @@ IMREAD awg:CH1:FREQ awg:CH1:AMPL awg:CH1:FUNC
 
 ## Teardown
 
-IUNLOCK triggers `safe_state()` which turns off all outputs automatically.
+`BRELEASE` triggers `safe_state()` on every instrument of the bench: the outputs of the
+generator are switched off and the instrument confirms. `ISAFE awg` does the same for the
+generator only and keeps the bench.
 
 ```
-IUNLOCK awg
+IREMOVE awg
 OK
 
-IREMOVE awg
+BRELEASE
 OK
 ```
 
 ## Full Session Example
 
 ```
+testcore#1 > BTAKE
+{ ...the state of the bench... }
 testcore#1 > IADD awg agilent33500 TCPIP0::192.168.1.50::inst0::INSTR
-OK
-testcore#1 > ILOCK awg
 OK
 testcore#1 > IINIT awg
 OK
@@ -320,7 +325,7 @@ testcore#1 > IREAD awg CH1:FREQ
 "10000.0"
 testcore#1 > KSET awg:ch1:freq 10000
 OK
-testcore#1 > IUNLOCK awg
+testcore#1 > BRELEASE
 OK
 ```
 

@@ -132,6 +132,13 @@ class ClientHandler:
         # Send response
         await self._write(response)
 
+        # SHUTDOWN: the server stops once the reply has been written
+        if getattr(self, "_pending_shutdown", False):
+            self._pending_shutdown = False
+            server = get_server()
+            if server:
+                server.request_shutdown()
+
         # Deferred MONITOR registration: activate AFTER +OK is sent,
         # so monitor broadcasts don't arrive before the client sees +OK
         if getattr(self, "_pending_monitor", False):
@@ -150,7 +157,7 @@ class ClientHandler:
         """Cut a client that does not read what the server sends it.
 
         Aborting the transport ends the read loop, and close() then does the
-        normal cleanup (locks, subscriptions).
+        normal cleanup (bench, subscriptions).
         """
         logger.warning(f"Client {self.client_id} dropped: {reason}")
         try:
@@ -159,66 +166,25 @@ class ClientHandler:
             pass
 
     async def close(self):
-        """Close client connection and release all held locks."""
+        """Close the connection. If it was the controller, the bench is lost."""
         if not self.running:
             return
 
         self.running = False
 
-        # A trip latch belongs to the session: it goes with it
+        # The controller is gone: every instrument safe, bench free
         try:
-            from .watch import get_watch_manager
-            get_watch_manager().forget_session(self.client_id)
+            if get_registry().bench.owner == self.client_id:
+                from .commands import release_bench
+                failed = await release_bench("connection closed")
+                logger.info(
+                    f"Client {self.client_id} disconnect: bench lost"
+                    + (f", NOT safe: {', '.join(n for n, _ in failed)}"
+                       if failed else ", every instrument made safe"))
         except Exception as e:
             logger.error(
                 f"Client {self.client_id} disconnect: "
-                f"failed to drop the trip latch: {e}")
-
-        # Release all locks held by this session (spec §9.1)
-        try:
-            registry = get_registry()
-            from .store import get_store
-            store = get_store()
-            for name in registry.list_instruments():
-                inst = registry.get(name)
-                if inst.lock_owner == self.client_id:
-                    try:
-                        from .watch import get_watch_manager
-                        from .instruments import FaultError
-                        get_watch_manager().stop_instrument(name)
-                        try:
-                            # The owner is gone: release the lock even if
-                            # safe_state fails (instrument → FAULT, recoverable
-                            # by any session with ILOCK + IRESET)
-                            registry.unlock(name, self.client_id,
-                                            keep_owner_on_failure=False)
-                        except FaultError as e:
-                            logger.error(
-                                f"Client {self.client_id} disconnect: {e}")
-                            from .events import publish_instrument_event
-                            await publish_instrument_event(
-                                "FAULT", name, reason="safe_state_failed")
-                        # Invalidate MEAS for this instrument
-                        invalidated = store.invalidate_meas(name)
-                        from .events import publish_meas_event
-                        for inst_name, resource, meas in invalidated:
-                            await publish_meas_event(
-                                inst_name, resource,
-                                meas.value, meas.ts, meas.status)
-                        logger.info(
-                            f"Client {self.client_id} disconnect: "
-                            f"unlocked {name}")
-                        # Publish lock release event
-                        from .events import publish_lock_event
-                        await publish_lock_event(
-                            "released", name, self.client_id,
-                            reason="disconnect")
-                    except Exception as e:
-                        logger.error(
-                            f"Client {self.client_id} disconnect: "
-                            f"failed to unlock {name}: {e}")
-        except Exception as e:
-            logger.error(f"Client {self.client_id} disconnect cleanup error: {e}")
+                f"failed to release the bench: {e}")
 
         # Release RO keys owned by this session
         try:
@@ -277,6 +243,7 @@ class TestCoreServer:
         self.total_connections: int = 0
         self.total_commands: int = 0
         self.rejected_connections: int = 0
+        self.shutdown_requested = asyncio.Event()
         _server = self
 
     async def broadcast_monitors(self, data: bytes):
@@ -301,6 +268,10 @@ class TestCoreServer:
         self.running = True
         addr = self.server.sockets[0].getsockname()
         logger.info(f"TestCore server started on {addr[0]}:{addr[1]}")
+        from . import __version__
+        from .journal import get_journal
+        get_journal().fact(
+            f"SERVER START version {__version__} on {addr[0]}:{addr[1]}")
 
         async with self.server:
             await self.server.serve_forever()
@@ -343,10 +314,15 @@ class TestCoreServer:
 
         task.add_done_callback(_cleanup)
 
+    def request_shutdown(self) -> None:
+        """SHUTDOWN was answered: run_server() stops the server."""
+        logger.info("Shutdown requested by a client")
+        self.shutdown_requested.set()
+
     async def stop(self):
         """Stop the server gracefully.
 
-        1. Close all client connections (triggers lock cleanup per client)
+        1. Close all client connections (the controller's loses the bench)
         2. Safe-state all remaining instruments (belt-and-suspenders)
         3. Disconnect all instruments
         4. Stop listening
@@ -357,7 +333,7 @@ class TestCoreServer:
         logger.info("Stopping TestCore server...")
         self.running = False
 
-        # Close all client connections (each triggers lock release + safe_state)
+        # Close all client connections (the controller's makes the bench safe)
         for client_id, task in list(self.clients.items()):
             logger.info(f"Closing client {client_id}")
             task.cancel()
@@ -369,14 +345,11 @@ class TestCoreServer:
         from .watch import get_watch_manager
         get_watch_manager().stop_all()
 
-        # Stop health monitoring tasks
-        from .health import get_health_monitor
-        get_health_monitor().stop_all()
-
-        # Belt-and-suspenders: safe_state + disconnect ALL instruments
-        # regardless of lock state (covers edge cases where client cleanup
-        # failed or instruments were added without locks)
+        # Belt-and-suspenders: safe_state + disconnect ALL instruments,
+        # whether or not somebody held the bench
+        from .journal import get_journal
         registry = get_registry()
+        registry.bench.owner = None
         for name in registry.list_instruments():
             try:
                 inst = registry.get(name)
@@ -385,6 +358,8 @@ class TestCoreServer:
                     logger.info(f"Shutdown: {name} safe_state OK")
                 except Exception as e:
                     logger.warning(f"Shutdown: {name} safe_state failed: {e}")
+                    get_journal().fact(
+                        f"NOT safe at server stop: {name}: {e}")
                 try:
                     inst.driver.disconnect()
                     logger.info(f"Shutdown: {name} disconnected")
@@ -398,6 +373,7 @@ class TestCoreServer:
             self.server.close()
             await self.server.wait_closed()
 
+        get_journal().fact("SERVER STOP")
         logger.info("TestCore server stopped")
 
 
@@ -408,9 +384,9 @@ async def load_bench_config(path: str) -> None:
         name driver [address] [key=value ...]
 
     Failures are logged and skipped — a bad line does not abort startup.
-    Uses session_id=0 (server bootstrap context).
+    The server holds the bench as session 0 while it reads the file, and
+    leaves it free at the end.
     """
-    import os
     from .commands import handle_instrument_add
 
     ctx = {"session_id": 0}
@@ -421,24 +397,32 @@ async def load_bench_config(path: str) -> None:
         logger.error(f"bench.cfg: cannot open '{path}': {e}")
         return
 
+    registry = get_registry()
+    registry.take(0)
     loaded = 0
-    for lineno, raw in enumerate(lines, 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            logger.warning(f"bench.cfg:{lineno}: skipped (need at least name driver): {line!r}")
-            continue
-        try:
-            resp = await handle_instrument_add(parts, ctx)
-            if resp == b"+OK\r\n":
-                logger.info(f"bench.cfg:{lineno}: added {parts[0]}")
-                loaded += 1
-            else:
-                logger.warning(f"bench.cfg:{lineno}: IADD {parts[0]} failed: {resp!r}")
-        except Exception as e:
-            logger.error(f"bench.cfg:{lineno}: IADD {parts[0]} error: {e}")
+    try:
+        for lineno, raw in enumerate(lines, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                logger.warning(
+                    f"bench.cfg:{lineno}: skipped "
+                    f"(need at least name driver): {line!r}")
+                continue
+            try:
+                resp = await handle_instrument_add(parts, ctx)
+                if resp == b"+OK\r\n":
+                    logger.info(f"bench.cfg:{lineno}: added {parts[0]}")
+                    loaded += 1
+                else:
+                    logger.warning(
+                        f"bench.cfg:{lineno}: IADD {parts[0]} failed: {resp!r}")
+            except Exception as e:
+                logger.error(f"bench.cfg:{lineno}: IADD {parts[0]} error: {e}")
+    finally:
+        registry.bench.owner = None
 
     logger.info(f"bench.cfg: {loaded} instrument(s) loaded from '{path}'")
 
@@ -449,9 +433,17 @@ async def run_server(host: str = "127.0.0.1", port: int = 6399,
     server = TestCoreServer(host, port, max_clients=max_clients)
     if bench_file:
         await load_bench_config(bench_file)
+    serving = asyncio.ensure_future(server.start())
+    asked = asyncio.ensure_future(server.shutdown_requested.wait())
     try:
-        await server.start()
+        await asyncio.wait({serving, asked},
+                           return_when=asyncio.FIRST_COMPLETED)
+        if serving.done():
+            serving.result()            # a failure to start is reported
     except KeyboardInterrupt:
         logger.info("Received interrupt signal")
     finally:
+        asked.cancel()
         await server.stop()
+        serving.cancel()
+        await asyncio.wait({serving})

@@ -11,7 +11,7 @@ mode and can only receive events + issue SUBSCRIBE/UNSUBSCRIBE/PING.
 Event channels:
     watch       — Watch guard triggers
     instrument  — State changes (ADD, REMOVE, INIT, FAULT, etc.)
-    lock        — Lock acquired / released / force-released
+    bench       — Bench taken / lost (with the cause)
     session     — Client connect / disconnect
     kv          — KV store changes (KSET), supports glob key filter
                   e.g. kv:alert:* receives only keys matching alert:*
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 VALID_CHANNELS = frozenset({
     "watch",
     "instrument",
-    "lock",
+    "bench",
     "session",
     "kv",
     "meas",
@@ -81,10 +81,19 @@ async def send_or_drop(handler, data: bytes) -> bool:
     SLOW_CLIENT_TIMEOUT: the caller must then drop it.
     """
     try:
-        await asyncio.wait_for(handler._write(data), timeout=SLOW_CLIENT_TIMEOUT)
-        return True
+        write = asyncio.ensure_future(handler._write(data))
     except Exception:
         return False
+    # asyncio.wait, not asyncio.wait_for: see _in_thread() in instruments.py
+    try:
+        done, _ = await asyncio.wait({write}, timeout=SLOW_CLIENT_TIMEOUT)
+    except asyncio.CancelledError:
+        write.cancel()
+        raise
+    if not done:
+        write.cancel()
+        return False
+    return not write.cancelled() and write.exception() is None
 
 
 def _drop(handler, reason: str) -> None:
@@ -246,17 +255,16 @@ async def publish_instrument_event(event_type: str, instrument: str, **kwargs):
     await bus.publish("instrument", payload)
 
 
-async def publish_lock_event(event_type: str, instrument: str, session_id: int, **kwargs):
-    """Publish a lock event."""
+async def publish_bench_event(event_type: str, session_id: int | None, **kwargs):
+    """Publish a bench event: "taken", or "lost" with the cause."""
     bus = get_event_bus()
     payload = {
         "type": event_type,
-        "instrument": instrument,
         "session_id": session_id,
         "timestamp": int(time.time() * 1_000_000),
         **kwargs,
     }
-    await bus.publish("lock", payload)
+    await bus.publish("bench", payload)
 
 
 async def publish_session_event(event_type: str, session_id: int, **kwargs):

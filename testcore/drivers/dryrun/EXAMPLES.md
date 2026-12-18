@@ -5,10 +5,11 @@ Simulated instrument for testing. Default resources: `CH1`, `CH2`, `VOUT`, `FREQ
 ## Setup
 
 ```
+BTAKE
 IADD sim dryrun
-ILOCK sim
-IINIT sim
 ```
+
+`BTAKE` takes the bench: this connection is the controller.
 
 ## Read / Write Resources
 
@@ -57,16 +58,31 @@ IRAW sim MEAS:VOLT?
 "DRYRUN_ECHO: MEAS:VOLT?"
 ```
 
-## Instrument Info
+## Bench Info
 
 ```
-IINFO sim
-name:sim
-driver:dryrun
-state:READY
-resources:4
-lock_owner:1
-...
+BINFO
+{
+  "owner": {
+    "session": 1,
+    "name": "",
+    "since": 1796721124.52
+  },
+  "trip": null,
+  "last_loss": null,
+  "instruments": {
+    "sim": {
+      "driver": "dryrun",
+      "state": "OK",
+      "reason": "",
+      "source": false,
+      "watches": 0,
+      "calls": 4,
+      "errors": 0,
+      "mean_response_ms": 0.21
+    }
+  }
+}
 ```
 
 ## Load CSV Data
@@ -93,27 +109,25 @@ Supported targets:
 ## Teardown
 
 ```
-IUNLOCK sim
+IREMOVE sim
 OK
 
-IREMOVE sim
+BRELEASE
 OK
 ```
 
 ## Full Session Example
 
 ```
+testcore#1 > BTAKE
+{ ...the state of the bench... }
 testcore#1 > IADD sim dryrun
-OK
-testcore#1 > ILOCK sim
-OK
-testcore#1 > IINIT sim
 OK
 testcore#1 > IRESOURCES sim
 1) "CH1"
 2) "CH2"
-3) "FREQ"
-4) "VOUT"
+3) "VOUT"
+4) "FREQ"
 testcore#1 > IWRITE sim VOUT 5.0
 OK
 testcore#1 > IREAD sim VOUT
@@ -122,6 +136,6 @@ testcore#1 > KSET meas:voltage 5.0
 OK
 testcore#1 > KGET meas:voltage
 "5.0"
-testcore#1 > IUNLOCK sim
+testcore#1 > BRELEASE
 OK
 ```

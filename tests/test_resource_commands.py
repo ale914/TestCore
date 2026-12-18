@@ -2,12 +2,12 @@
 # Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
 # See LICENSE file for details.
 
-"""Tests for Resource Commands (spec §6.4)."""
+"""Tests for the resource commands: IREAD, IWRITE, IRAW, IMREAD, ILOAD."""
 
 import pytest
 from testcore.commands import (
     handle_read, handle_write, handle_raw, handle_readmulti,
-    handle_load, handle_lock, handle_instrument_add
+    handle_load
 )
 from testcore.instruments import get_registry, InstrumentState
 from testcore.protocol import RESPParser
@@ -23,26 +23,12 @@ def ctx(session_id):
     return {"session_id": session_id}
 
 
-@pytest.fixture(autouse=True)
-def reset_registry():
-    """Reset instrument registry before each test."""
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
-
-
 async def setup_ready_instrument(name, resources=None):
-    """Helper: add, lock, and init instrument to READY state."""
+    """Helper: session 1 holds the bench, with the instrument on it."""
     registry = get_registry()
     registry.add(name, DRYRUN_PATH,
                  config={"resources": resources or ["FREQ", "POWER"]})
-    registry.lock(name, SESSION_1)
-    await registry.init_instrument(name)
+    registry.take(SESSION_1)
 
 
 class TestReadCommand:
@@ -72,12 +58,20 @@ class TestReadCommand:
         assert b'-IDLE' in response
 
     @pytest.mark.asyncio
-    async def test_read_on_locked_not_init(self):
+    async def test_read_without_iinit(self):
+        """IINIT is a command, not a state to go through."""
         registry = get_registry()
         registry.add("vsg", DRYRUN_PATH, config={"resources": ["FREQ"]})
-        registry.lock("vsg", SESSION_1)
+        registry.take(SESSION_1)
         response = await handle_read(["vsg:FREQ"], ctx(SESSION_1))
-        assert b'-NOTINIT' in response
+        assert response == b'$3\r\n0.0\r\n'
+
+    @pytest.mark.asyncio
+    async def test_read_unknown_resource_leaves_the_instrument_ok(self):
+        await setup_ready_instrument("vsg")
+        response = await handle_read(["vsg:NOPE"], ctx(SESSION_1))
+        assert response.startswith(b'-DRIVER')
+        assert get_registry().get("vsg").state == InstrumentState.OK
 
     @pytest.mark.asyncio
     async def test_read_on_fault(self):
@@ -103,6 +97,7 @@ class TestReadCommand:
 
     @pytest.mark.asyncio
     async def test_read_nonexistent_instrument(self):
+        get_registry().take(SESSION_1)
         response = await handle_read(["missing:FREQ"], ctx(SESSION_1))
         assert b'-DRIVER' in response
 
@@ -115,7 +110,7 @@ class TestReadCommand:
     async def test_read_no_session(self):
         await setup_ready_instrument("vsg")
         response = await handle_read(["vsg:FREQ"])
-        assert b'no session' in response
+        assert b'-LOCKED' in response
 
 
 class TestWriteCommand:
@@ -210,8 +205,6 @@ class TestReadmultiCommand:
         await setup_ready_instrument("vsg", ["FREQ"])
         registry = get_registry()
         registry.add("sa", DRYRUN_PATH, config={"resources": ["SPAN"]})
-        registry.lock("sa", SESSION_1)
-        await registry.init_instrument("sa")
 
         response = await handle_readmulti(
             ["vsg:FREQ", "sa:SPAN"], ctx(SESSION_1))
@@ -294,4 +287,4 @@ class TestLoadCommand:
         await setup_ready_instrument("vsg")
         response = await handle_load(
             ["vsg", "wave1", str(csv_file)])
-        assert b'no session' in response
+        assert b'-LOCKED' in response

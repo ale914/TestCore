@@ -9,6 +9,7 @@ Spins up a real TestCoreServer and tests the Python client against it.
 
 import asyncio
 import json
+import re
 import threading
 import time
 import pytest
@@ -16,16 +17,17 @@ import pytest
 from testcore.server import TestCoreServer
 from testcore.store import get_store
 from testcore.instruments import get_registry
+from testcore.base_driver import TransportTimeout
 from testcore_client import (
     TestCore,
     CommandError,
     ReadOnlyError,
     IdleError,
     LockedError,
-    NotInitError,
     FaultError,
     TrippedError,
 )
+from testcore_client import DriverError as ClientDriverError
 
 
 # ---------------------------------------------------------------------------
@@ -34,16 +36,7 @@ from testcore_client import (
 
 @pytest.fixture(autouse=True)
 def reset_state():
-    """Reset store, registry, event bus before each test."""
-    store = get_store()
-    store._data.clear()
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
+    """Reset the event bus before each test (the rest is in conftest)."""
     import testcore.events as events_mod
     events_mod._event_bus = None
 
@@ -237,51 +230,39 @@ class TestKVCommands:
 class TestInstrumentCommands:
 
     def test_add_list_remove(self, tc):
+        tc.btake()
         assert tc.iadd("dev1", "dryrun") is True
         instruments = tc.ilist()
         assert "dev1" in instruments
         assert tc.iremove("dev1") is True
         assert "dev1" not in tc.ilist()
 
-    def test_lock_unlock(self, tc):
-        tc.iadd("inst1", "dryrun")
-        assert tc.ilock("inst1") is True
-        locks = tc.ilocked()
-        assert "inst1" in locks
-        assert tc.iunlock("inst1") is True
-
     def test_init(self, tc):
+        tc.btake()
         tc.iadd("inst2", "dryrun")
-        tc.ilock("inst2")
         assert tc.iinit("inst2") is True
 
     def test_read_write(self, tc):
+        tc.btake()
         tc.iadd("gen", "dryrun")
-        tc.ilock("gen")
-        tc.iinit("gen")
+        assert tc.iread("gen FREQ") == "0.0"           # no IINIT needed
         assert tc.iwrite("gen FREQ", "1e6") is True
-        val = tc.iread("gen FREQ")
-        assert val is not None
+        assert tc.iread("gen FREQ") == "1e6"
 
     def test_imread(self, tc):
+        tc.btake()
         tc.iadd("m1", "dryrun")
-        tc.ilock("m1")
-        tc.iinit("m1")
         results = tc.imread("m1 FREQ", "m1 VOUT")
-        assert isinstance(results, list)
-        assert len(results) == 2
+        assert results == ["0.0", "0.0"]
 
     def test_iraw(self, tc):
+        tc.btake()
         tc.iadd("raw1", "dryrun")
-        tc.ilock("raw1")
-        tc.iinit("raw1")
-        result = tc.iraw("raw1 *IDN?")
-        assert result is not None
+        assert tc.iraw("raw1 *IDN?") == "DRYRUN_ECHO: *IDN?"
 
     def test_isave_screen(self, tc, tmp_path):
+        tc.btake()
         tc.iadd("sv1", "dryrun")
-        tc.ilock("sv1")
-        tc.iinit("sv1")
         out_file = str(tmp_path / "screen.png")
         result = tc.isave("sv1 SCREEN", out_file)
         assert "bytes saved" in result
@@ -291,9 +272,8 @@ class TestInstrumentCommands:
         assert os.path.getsize(out_file) > 0
 
     def test_isave_data(self, tc, tmp_path):
+        tc.btake()
         tc.iadd("sv2", "dryrun")
-        tc.ilock("sv2")
-        tc.iinit("sv2")
         tc.iwrite("sv2 FREQ", "1e6")
         out_file = str(tmp_path / "data.csv")
         result = tc.isave("sv2 DATA", out_file)
@@ -303,50 +283,239 @@ class TestInstrumentCommands:
         assert "FREQ" in content
 
     def test_isave_unknown_target(self, tc, tmp_path):
+        tc.btake()
         tc.iadd("sv3", "dryrun")
-        tc.ilock("sv3")
-        tc.iinit("sv3")
-        from testcore_client import DriverError as ClientDriverError
         with pytest.raises(ClientDriverError):
             tc.isave("sv3 UNKNOWN", str(tmp_path / "x.bin"))
 
-    def test_iinfo(self, tc):
-        tc.iadd("info1", "dryrun")
-        info = tc.iinfo("info1")
-        assert isinstance(info, str)
-        assert "info1" in info
-
     def test_iresources(self, tc):
+        tc.btake()
         tc.iadd("res1", "dryrun")
-        resources = tc.iresources("res1")
-        assert isinstance(resources, list)
-        assert len(resources) > 0
+        assert tc.iresources("res1") == ["CH1", "CH2", "VOUT", "FREQ"]
 
     def test_idle_error(self, tc):
-        tc.iadd("idle1", "dryrun")
-        with pytest.raises(IdleError):
+        """Nobody holds the bench."""
+        with pytest.raises(IdleError, match="BTAKE first"):
             tc.iread("idle1 FREQ")
 
-    def test_locked_error(self, server_port):
-        tc1 = TestCore(host="127.0.0.1", port=server_port)
-        tc2 = TestCore(host="127.0.0.1", port=server_port)
-        tc1.iadd("shared", "dryrun")
-        tc1.ilock("shared")
-        with pytest.raises(LockedError):
-            tc2.ilock("shared")
-        tc1.close()
-        tc2.close()
-
-    def test_notinit_error(self, tc):
-        tc.iadd("ni1", "dryrun")
-        tc.ilock("ni1")
-        with pytest.raises(NotInitError):
-            tc.iread("ni1 FREQ")
-
     def test_driver_list(self, tc):
+        tc.btake()
         tc.iadd("drv1", "dryrun")
-        drivers = tc.driver_list()
-        assert isinstance(drivers, list)
+        assert tc.driver_list() == ["dryrun"]
+
+
+# ---------------------------------------------------------------------------
+# The bench, end to end: two programs, one server
+# ---------------------------------------------------------------------------
+
+class TestBench:
+    """What TCSeq and a dashboard (or a console) see of each other."""
+
+    @pytest.fixture
+    def controller(self, server_port):
+        client = TestCore(host="127.0.0.1", port=server_port, timeout=3.0,
+                          name="TCSeq")
+        yield client
+        client.close()
+
+    @pytest.fixture
+    def observer(self, server_port):
+        client = TestCore(host="127.0.0.1", port=server_port, timeout=3.0,
+                          name="dashboard")
+        yield client
+        client.close()
+
+    @staticmethod
+    def _station(controller):
+        """The controller takes the bench: a supply, a generator, a power
+        meter and an analyzer. The first two are sources."""
+        controller.btake()
+        for name in ("psu", "sg", "pm", "sa"):
+            controller.iadd(name, "dryrun")
+        registry = get_registry()
+        for name in ("psu", "sg"):
+            registry.get(name).driver.SAFE_STATE_CRITICAL = True
+        return registry
+
+    def test_take_answers_with_the_bench(self, controller):
+        doc = controller.btake()
+        assert doc["owner"]["name"] == "TCSeq"
+        assert doc["trip"] is None and doc["last_loss"] is None
+        assert doc["instruments"] == {}
+        assert controller.binfo() == doc
+
+    def test_second_program_is_refused_with_who_and_since(
+            self, controller, observer):
+        controller.btake()
+        with pytest.raises(LockedError) as refusal:
+            observer.btake()
+        assert re.fullmatch(
+            r"bench in use by TCSeq \(session \d+\) since \d\d:\d\d:\d\d",
+            str(refusal.value))
+
+    def test_observer_looks_and_does_not_touch(self, controller, observer):
+        registry = self._station(controller)
+        controller.iwrite("psu VOUT", "28")
+        controller.iread("pm CH1", meas=True)
+        controller.iwatch("psu CH2", 100)
+        controller.kset("run:serial", "SN042")
+        calls = registry.get("pm").total_calls
+
+        # Looking: none of this reaches an instrument
+        doc = observer.binfo()
+        assert doc["owner"]["name"] == "TCSeq"
+        assert list(doc["instruments"]) == ["psu", "sg", "pm", "sa"]
+        assert doc["instruments"]["psu"]["source"] is True
+        assert doc["instruments"]["psu"]["watches"] == 1
+        assert observer.ilist() == ["pm", "psu", "sa", "sg"]
+        assert "CH1" in observer.iresources("pm")
+        assert observer.mget("pm CH1")["value"] == "0.0"
+        assert observer.iwatches() == ["psu:CH2:100"]
+        assert observer.kget("run:serial") == "SN042"
+        assert registry.get("pm").total_calls == calls
+
+        # Touching: refused, with who holds the bench
+        for attempt in (lambda: observer.iread("pm CH1"),
+                        lambda: observer.iwrite("psu VOUT", "0"),
+                        lambda: observer.iraw("sa *RST"),
+                        lambda: observer.isafe("psu"),
+                        lambda: observer.bsafe(),
+                        lambda: observer.bclear(),
+                        lambda: observer.brelease(),
+                        lambda: observer.iunwatch("psu", "CH2"),
+                        lambda: observer.iadd("mine", "dryrun"),
+                        lambda: observer.iremove("psu")):
+            with pytest.raises(LockedError, match="in use by TCSeq"):
+                attempt()
+        assert registry.get("psu").driver.read("VOUT") == "28"
+        assert controller.iwatches() == ["psu:CH2:100"]
+
+    def test_release_makes_safe_and_frees(self, controller, observer):
+        registry = self._station(controller)
+        controller.iwrite("psu VOUT", "28")
+        controller.iwrite("sa FREQ", "1e9")
+        controller.iwatch("pm CH1", 100)
+
+        assert controller.brelease() is True
+
+        assert registry.get("psu").driver.read("VOUT") == "0.0"
+        assert registry.get("sa").driver.read("FREQ") == "0.0"
+        with pytest.raises(IdleError):
+            controller.iread("psu VOUT")               # must take it again
+
+        doc = observer.btake()
+        assert doc["owner"]["name"] == "dashboard"
+        assert doc["last_loss"]["cause"] == "released"
+        assert doc["last_loss"]["name"] == "TCSeq"
+        assert doc["last_loss"]["not_safe"] == []
+        assert observer.iwatches() == []
+        assert observer.iread("psu VOUT") == "0.0"
+
+    def test_controller_crash_makes_safe_and_frees(self, controller, observer):
+        """TCSeq dies with the supply on: the server switches it off."""
+        registry = self._station(controller)
+        controller.iwrite("psu VOUT", "28")
+        controller.iwatch("pm CH1", 100)
+
+        controller.close()
+        time.sleep(0.3)
+
+        assert registry.get("psu").driver.read("VOUT") == "0.0"
+        doc = observer.binfo()
+        assert doc["owner"] is None
+        assert doc["last_loss"]["cause"] == "connection closed"
+        assert doc["last_loss"]["name"] == "TCSeq"
+        assert doc["last_loss"]["not_safe"] == []
+        assert observer.iwatches() == []
+        assert observer.btake()["owner"]["name"] == "dashboard"
+
+    def test_supply_that_cannot_be_switched_off_is_reported(
+            self, controller, observer):
+        registry = self._station(controller)
+
+        def stuck():
+            raise RuntimeError("OUTP OFF: no confirmation")
+        registry.get("psu").driver.safe_state = stuck
+
+        with pytest.raises(FaultError, match="NOT safe: psu"):
+            controller.brelease()
+
+        # Released anyway, and whoever comes next is told before starting
+        doc = observer.btake()
+        assert doc["last_loss"]["not_safe"] == ["psu"]
+        assert doc["instruments"]["psu"]["state"] == "FAULT"
+        assert "no confirmation" in doc["instruments"]["psu"]["reason"]
+        assert doc["instruments"]["sg"]["state"] == "OK"
+
+    def test_instrument_that_stops_answering_and_comes_back(self, controller):
+        registry = self._station(controller)
+        sa = registry.get("sa")
+        good_read = sa.driver.read
+
+        def silent(resource):
+            raise TransportTimeout("no response to 'FREQ?' within 5s")
+        sa.driver.read = silent
+
+        with pytest.raises(ClientDriverError, match="timeout"):
+            controller.iread("sa FREQ")
+        # From here on every command says why, until the reconnection
+        with pytest.raises(FaultError, match="no answer.*IRECONNECT"):
+            controller.iwrite("sa FREQ", "1e9")
+        assert controller.binfo()["instruments"]["sa"]["state"] == "FAULT"
+        assert controller.iread("pm CH1") == "0.0"     # the others go on
+
+        sa.driver.read = good_read                     # cable plugged back
+        assert controller.ireconnect("sa") is True
+        assert controller.binfo()["instruments"]["sa"]["state"] == "OK"
+        assert controller.iread("sa FREQ") == "0.0"
+
+    def test_trip_seen_by_both(self, controller, observer):
+        """The guard switches the sources off; the controller is refused at
+        its next command, the observer reads the trip in the bench state."""
+        registry = self._station(controller)
+        controller.iwrite("psu VOUT", "28")
+        controller.iwrite("sg CH1", "10")
+        controller.iwrite("pm CH1", "41.2")            # output power, too high
+        controller.iwatch("pm CH1", 100, max=40, do=["BSAFE"])
+        time.sleep(0.35)
+
+        assert registry.get("psu").driver.read("VOUT") == "0.0"
+        assert registry.get("sg").driver.read("CH1") == "0.0"
+
+        with pytest.raises(TrippedError, match="pm CH1: 41.2 > MAX 40"):
+            controller.iwrite("psu VOUT", "28")
+        trip = observer.binfo()["trip"]
+        assert trip["instrument"] == "pm" and trip["cause"] == "41.2 > MAX 40"
+        assert observer.iwatches() == ["pm:CH1:100:MAX=40.0:DO=1:TRIPPED"]
+
+        registry.get("pm").driver._state["CH1"] = "10.0"
+        assert controller.bclear() is True
+        assert observer.binfo()["trip"] is None
+        assert controller.iwrite("psu VOUT", "28") is True
+
+    def test_observer_is_told_by_events(self, controller, server_port):
+        watcher = TestCore(host="127.0.0.1", port=server_port, timeout=3.0)
+        received = []
+
+        def listener():
+            for channel, payload in watcher.listen("bench"):
+                received.append(payload)
+                if len(received) >= 2:
+                    break
+
+        t = threading.Thread(target=listener, daemon=True)
+        t.start()
+        time.sleep(0.2)
+
+        controller.btake()
+        controller.brelease()
+        t.join(timeout=3)
+        watcher.close()
+
+        assert [e["type"] for e in received] == ["taken", "lost"]
+        assert received[0]["name"] == "TCSeq"
+        assert received[1]["cause"] == "released"
+        assert received[1]["not_safe"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -476,11 +645,9 @@ class TestWorkflow:
     def test_typical_test_script(self, tc):
         """Simulate a simplified test script workflow."""
         # Setup (dryrun has CH1, CH2, VOUT, FREQ)
+        tc.btake()
         tc.iadd("gen", "dryrun")
         tc.iadd("meas", "dryrun")
-
-        # Lock and init
-        tc.ilock("gen", "meas")
         tc.iinit("gen")
         tc.iinit("meas")
 
@@ -510,7 +677,7 @@ class TestWorkflow:
         assert results[2] == "pass"
 
         # Cleanup
-        tc.iunlock("gen", "meas")
+        tc.brelease()
 
 
 
@@ -599,15 +766,14 @@ class TestPipeline:
 
     def test_pipeline_instrument_workflow(self, tc):
         """Pipeline for instrument setup."""
-        tc.iadd("pgen", "dryrun")
-
         with tc.pipeline() as pipe:
-            pipe.ilock("pgen")
+            pipe.btake()
+            pipe.iadd("pgen", "dryrun")
             pipe.iinit("pgen")
             results = pipe.execute()
 
-        assert results[0] is True
-        assert results[1] is True
+        assert results[0]["owner"]["session"] >= 1
+        assert results[1:] == [True, True]
 
         # Read/write via pipeline
         with tc.pipeline() as pipe:
@@ -618,9 +784,11 @@ class TestPipeline:
 
         assert results[0] is True
         assert results[1] is True
-        assert results[2] is not None
+        assert results[2] == "1e6"
 
-        tc.iunlock("pgen")
+        with tc.pipeline() as pipe:
+            pipe.brelease()
+            assert pipe.execute() == [True]
 
     def test_pipeline_multiple_execute(self, tc):
         """Pipeline can be reused after execute."""
@@ -640,10 +808,9 @@ class TestGuard:
     """Guard actions, the trip latch and the safe commands, from the client."""
 
     def _bench(self, tc):
+        tc.btake()
         for name in ("pm", "sg"):
             tc.iadd(name, "dryrun")
-            tc.ilock(name)
-            tc.iinit(name)
         registry = get_registry()
         registry.get("sg").driver.SAFE_STATE_CRITICAL = True
         return registry.get("pm"), registry.get("sg")

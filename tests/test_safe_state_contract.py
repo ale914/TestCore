@@ -7,7 +7,7 @@
 - Sources (power supplies, generators): the safe state matters for the bench. The driver sets
   SAFE_STATE_CRITICAL, uses dedicated commands (not *RST), has the instrument confirm, and raises
   DriverError if it could not be done: the exception is the only way the server can know the
-  instrument was NOT made safe, and report FAULT instead of IDLE.
+  instrument was NOT made safe, and say so when the bench is released.
 - Analysis instruments (oscilloscopes, analyzers): nothing dangerous to switch off. Best effort
   *RST, no confirmation and no waiting (a reset can take many seconds), never a fault.
 """
@@ -18,7 +18,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from testcore.base_driver import DriverError, ScpiDriver, TransportTimeout
-from testcore.commands import handle_lock, handle_unlock, handle_instrument_init, handle_watch
+from testcore.commands import (
+    handle_bench_take, handle_bench_release, handle_bench_info, handle_watch,
+)
 from testcore.drivers.agilent33500 import Agilent33500Driver
 from testcore.drivers.generic_scpi import GenericScpiDriver
 from testcore.events import get_event_bus
@@ -68,20 +70,6 @@ class Transport:
 
 @pytest.fixture(autouse=True)
 def reset_all():
-    registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
-    registry._instruments.clear()
-    registry._driver_modules.clear()
-    store = get_store()
-    store._data.clear()
-    store._meas.clear()
-    wm = get_watch_manager()
-    wm.stop_all()
-    wm._watches.clear()
     import testcore.events as events_mod
     events_mod._event_bus = None
 
@@ -262,10 +250,10 @@ class TestAgilentSafeState:
 # ---------------------------------------------------------------------------
 
 async def _ready(name, driver, **transport_kw):
+    """Session 1 holds the bench, with the instrument on it."""
     t = Transport(**transport_kw)
     get_registry().add(name, driver, config={"transport": t})
-    assert await handle_lock([name], CTX) == b"+OK\r\n"
-    assert await handle_instrument_init([name], CTX) == b"+OK\r\n"
+    assert (await handle_bench_take([], CTX)).startswith(b"$")
     return get_registry().get(name), t
 
 
@@ -273,19 +261,21 @@ class TestServerSeesTheFailure:
 
     @pytest.mark.asyncio
     async def test_unreachable_source_is_a_fault(self):
-        """A generator that cannot be switched off is not safe: FAULT, lock kept."""
+        """A generator that cannot be switched off is not safe: the release
+        says so and the instrument is in FAULT for whoever comes next."""
         inst, t = await _ready("awg", "agilent33500")
         t.dead = True                                   # cable unplugged
-        r = await handle_unlock(["awg"], CTX)
-        assert r.startswith(b"-FAULT awg safe_state failed")
-        assert inst.state == InstrumentState.FAULT       # not IDLE: it was not made safe
-        assert inst.lock_owner == 1
+        r = await handle_bench_release([], CTX)
+        assert r.startswith(b"-FAULT bench released, NOT safe: awg safe_state failed")
+        assert inst.state == InstrumentState.FAULT
+        assert "safe state failed" in inst.fault_reason
+        assert get_registry().bench.last_loss["not_safe"] == ["awg"]
 
     @pytest.mark.asyncio
     async def test_reachable_source_released(self):
         inst, t = await _ready("awg", "agilent33500")
-        assert await handle_unlock(["awg"], CTX) == b"+OK\r\n"
-        assert inst.state == InstrumentState.IDLE
+        assert await handle_bench_release([], CTX) == b"+OK\r\n"
+        assert inst.state == InstrumentState.OK
         assert t.sent[-2:] == ["OUTP1 OFF", "OUTP2 OFF"]
 
     @pytest.mark.asyncio
@@ -293,16 +283,18 @@ class TestServerSeesTheFailure:
         """An oscilloscope that does not answer is not a risk for the bench: no fault."""
         inst, t = await _ready("scope", "generic_scpi")
         t.dead = True
-        assert await handle_unlock(["scope"], CTX) == b"+OK\r\n"
-        assert inst.state == InstrumentState.IDLE and inst.lock_owner is None
+        assert await handle_bench_release([], CTX) == b"+OK\r\n"
+        assert inst.state == InstrumentState.OK
+        assert get_registry().bench.last_loss["not_safe"] == []
 
     @pytest.mark.asyncio
-    async def test_iinfo_tells_which_kind(self):
-        from testcore.commands import handle_instrument_info
+    async def test_binfo_tells_which_kind(self):
         await _ready("awg", "agilent33500")
         await _ready("scope", "generic_scpi")
-        assert b"safe_state:critical" in await handle_instrument_info(["awg"], CTX)
-        assert b"safe_state:best_effort" in await handle_instrument_info(["scope"], CTX)
+        r = await handle_bench_info([], CTX)
+        doc = json.loads(r.split(b"\r\n", 1)[1])
+        assert doc["instruments"]["awg"]["source"] is True
+        assert doc["instruments"]["scope"]["source"] is False
 
 
 class TestGuardTripReportsSafeState:
@@ -322,11 +314,10 @@ class TestGuardTripReportsSafeState:
 
     async def _trip(self, break_safe_state):
         from testcore.commands import handle_instrument_add
+        await handle_bench_take([], CTX)
         await handle_instrument_add(["sim", "dryrun"], CTX)
-        await handle_lock(["sim"], CTX)
-        await handle_instrument_init(["sim"], CTX)
         inst = get_registry().get("sim")
-        # A guard without actions switches off the sources: make this one
+        # BSAFE acts on the sources: make this one
         inst.driver.SAFE_STATE_CRITICAL = True
         inst.driver._state["VOUT"] = "15.0"
         if break_safe_state:
@@ -343,7 +334,7 @@ class TestGuardTripReportsSafeState:
     async def test_event_says_safe_state_ok(self):
         inst, ev = await self._trip(break_safe_state=False)
         # Switched off and still usable: a trip is not a fault of the instrument
-        assert inst.state == InstrumentState.READY
+        assert inst.state == InstrumentState.OK
         assert inst.driver._state["CH1"] == "0.0"
         assert ev is not None and ev["safe_state"] == "ok"
         assert ev["cause"] == "15.0 > MAX 10"
@@ -369,18 +360,18 @@ class TestSilentInstrumentEndToEnd:
             get_registry().add("awg", "agilent33500", f"127.0.0.1:{fake.port}")
             inst = get_registry().get("awg")
             transport = inst.connect_config["transport"]
-            await handle_lock(["awg"], CTX)
-            inst.state = InstrumentState.READY           # skip IINIT: it would need answers
+            await handle_bench_take([], CTX)
             assert transport.get_timeout() == 5.0
 
             t0 = time.monotonic()
-            r = await handle_unlock(["awg"], CTX)
+            r = await handle_bench_release([], CTX)
             elapsed = time.monotonic() - t0
 
-            assert r.startswith(b"-FAULT awg safe_state failed")
+            assert r.startswith(b"-FAULT bench released, NOT safe: awg safe_state failed")
             assert b"no confirmation" in r
             assert 1.5 < elapsed < 3.5, elapsed          # 2 s, not 5 s and not forever
-            assert inst.state == InstrumentState.FAULT and inst.lock_owner == 1
+            assert inst.state == InstrumentState.FAULT
+            assert get_registry().bench.owner is None    # released anyway
             assert "OUTP1 OFF" in fake.received          # the command was sent
             assert transport.get_timeout() == 5.0        # restored
         finally:
@@ -394,16 +385,15 @@ class TestSilentInstrumentEndToEnd:
         try:
             get_registry().add("scope", "generic_scpi", f"127.0.0.1:{fake.port}")
             inst = get_registry().get("scope")
-            await handle_lock(["scope"], CTX)
-            inst.state = InstrumentState.READY
+            await handle_bench_take([], CTX)
 
             t0 = time.monotonic()
-            r = await handle_unlock(["scope"], CTX)
+            r = await handle_bench_release([], CTX)
             elapsed = time.monotonic() - t0
 
             assert r == b"+OK\r\n"
             assert elapsed < 0.5, elapsed                # no waiting for a reset to complete
-            assert inst.state == InstrumentState.IDLE
+            assert inst.state == InstrumentState.OK
             time.sleep(0.2)
             assert "*RST" in fake.received
             assert "*OPC?" not in fake.received

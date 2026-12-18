@@ -46,11 +46,6 @@ def reset_store():
     store._data.clear()
     from testcore.instruments import get_registry
     registry = get_registry()
-    for name in list(registry._instruments.keys()):
-        try:
-            registry.remove(name)
-        except Exception:
-            pass
     registry._instruments.clear()
 
 
@@ -117,7 +112,7 @@ class TestInfoCommand:
 
         assert "# Instruments" in result
         assert "instrument_count:0" in result
-        assert "locked_count:0" in result
+        assert "fault_count:0" in result
 
     @pytest.mark.asyncio
     async def test_info_invalid_section(self, mock_server):

@@ -8,12 +8,11 @@ No mapped resources. Use IRAW for all communication.
 IEEE 488.2 commands (*IDN?, *RST, *CLS, *TST?, *OPC?) via ScpiDriver base.
 
 Usage:
+    BTAKE
     IADD multimeter generic_scpi TCPIP::192.168.1.50::5025
-    ILOCK multimeter
-    IINIT multimeter
     IRAW multimeter MEAS:VOLT:DC?
     IRAW multimeter CONF:RES 1000
-    IUNLOCK multimeter
+    BRELEASE
 """
 
 from testcore import ScpiDriver, DriverError

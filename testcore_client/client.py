@@ -38,7 +38,7 @@ class TestCore:
 
     Or as context manager:
         with TestCore(name="my_test") as tc:
-            tc.ilock("vsg")
+            tc.btake()
             tc.iread("vsg FREQ")
     """
 
@@ -101,6 +101,12 @@ class TestCore:
             return self._cmd("PING", message)
         r = self._cmd("PING")
         return True if r == "PONG" else r
+
+    def shutdown(self) -> bool:
+        """SHUTDOWN: stop the server. Allowed to the controller (which loses
+        the bench first, every instrument safe) or to anyone while the bench
+        is free."""
+        return self._cmd("SHUTDOWN") == "OK"
 
     def time(self) -> tuple[int, int]:
         """TIME. Returns (unix_seconds, microseconds)."""
@@ -272,11 +278,6 @@ class TestCore:
     # Server introspection (§6.1)
     # ------------------------------------------------------------------
 
-    def dump(self) -> dict:
-        """DUMP. Returns parsed JSON dict of server state."""
-        r = self._cmd("DUMP")
-        return json.loads(r)
-
     def journal(self, *args: str) -> list[str] | int:
         """JOURNAL [count | +offset [count] | ALL | CLEAR] [REL].
 
@@ -329,22 +330,18 @@ class TestCore:
             return [r]
         return r
 
-    def iinfo(self, name: str) -> str:
-        """IINFO name. Returns instrument info string."""
-        return self._cmd("IINFO", name)
-
     def iresources(self, name: str) -> list[str]:
-        """IRESOURCES name. Returns list of resource names."""
+        """IRESOURCES name. Returns list of resource names.
+
+        Answered from what the server read when the instrument was connected:
+        the instrument is not asked, so an observer can call it.
+        """
         r = self._cmd("IRESOURCES", name)
         if r is None:
             return []
         if isinstance(r, str):
             return [r]
         return r
-
-    def iping(self, name: str) -> str:
-        """IPING name. Send *IDN? without lock. Returns IDN string."""
-        return self._cmd("IPING", name)
 
     def iwatch(self, target: str, interval_ms: int,
                min: float | None = None, max: float | None = None,
@@ -377,14 +374,14 @@ class TestCore:
         return r == "OK"
 
     def isafe(self, name: str) -> bool:
-        """ISAFE name. Safe state of one instrument; lock and state are kept.
+        """ISAFE name. Safe state of one instrument; the bench is kept.
 
         Raises FaultError if the instrument could not be made safe.
         """
         return self._cmd("ISAFE", name) == "OK"
 
     def bsafe(self) -> bool:
-        """BSAFE. Switch off every source held by this session, keep the locks.
+        """BSAFE. Switch off every source of the bench, keep the bench.
 
         Analysis instruments are not touched. Raises FaultError listing the
         sources that could not be made safe.
@@ -418,31 +415,6 @@ class TestCore:
             return [r]
         return r
 
-    def bench(self) -> list[dict]:
-        """BENCH. Returns operational view of all instruments.
-
-        Each dict has keys: name, state, owner, watches, health.
-
-        Example:
-            tc.bench()
-            # -> [{"name": "awg", "state": "READY", "owner": "1",
-            #       "watches": "0", "health": "10s"}, ...]
-        """
-        r = self._cmd("BENCH")
-        if not r:
-            return []
-        if isinstance(r, str):
-            r = [r]
-        result = []
-        for entry in r:
-            parts = entry.split()
-            d = {"name": parts[0], "state": parts[1]}
-            for p in parts[2:]:
-                k, v = p.split("=", 1)
-                d[k] = v
-            result.append(d)
-        return result
-
     def driver_list(self) -> list[str]:
         """DRIVER LIST. Returns list of loaded drivers."""
         r = self._cmd("DRIVER", "LIST")
@@ -453,36 +425,40 @@ class TestCore:
         return r
 
     # ------------------------------------------------------------------
-    # Lock (§6.5)
+    # Bench
     # ------------------------------------------------------------------
 
-    def ilock(self, *instruments: str) -> bool:
-        """ILOCK name [name ...]. Lock instruments. Returns True."""
-        r = self._cmd("ILOCK", *instruments)
-        return r == "OK"
+    def btake(self) -> dict:
+        """BTAKE. Take the bench: this connection becomes the controller.
 
-    def iunlock(self, *instruments: str) -> bool:
-        """IUNLOCK name [name ...]. Unlock instruments. Returns True."""
-        r = self._cmd("IUNLOCK", *instruments)
-        return r == "OK"
+        Returns the state of the bench, same as binfo(): look at it for
+        instruments in FAULT and for how the bench was lost the last time.
+        Raises LockedError (with who holds it and since when) if the bench
+        is taken by another connection.
+        """
+        return json.loads(self._cmd("BTAKE"))
 
-    def ilocked(self) -> dict[str, int]:
-        """ILOCKED. Returns dict {instrument: session_id}."""
-        r = self._cmd("ILOCKED")
-        if not r:
-            return {}
-        # Response is array of "name:session:id" strings
-        result = {}
-        for entry in r:
-            # Format: "instrument:session:session_id"
-            parts = entry.rsplit(":", 1)
-            if len(parts) == 2:
-                name = parts[0].replace(":session", "")
-                result[name] = int(parts[1])
-        return result
+    def brelease(self) -> bool:
+        """BRELEASE. Make every instrument safe and free the bench.
+
+        Raises FaultError naming the instruments that could not be made
+        safe; the bench is released anyway.
+        """
+        return self._cmd("BRELEASE") == "OK"
+
+    def binfo(self) -> dict:
+        """BINFO. State of the bench, for anyone.
+
+        Keys: owner ({session, name, since} or None), trip (the guard that
+        fired and was not confirmed, or None), last_loss ({cause, ts,
+        session, name, not_safe} or None), instruments ({name: {driver,
+        state, reason, source, watches, calls, errors, mean_response_ms}},
+        in bench order).
+        """
+        return json.loads(self._cmd("BINFO"))
 
     # ------------------------------------------------------------------
-    # Init / Reset / Align (§6.4)
+    # Init / Reconnect / Wait
     # ------------------------------------------------------------------
 
     def iinit(self, name: str, config_path: str | None = None,
@@ -496,21 +472,17 @@ class TestCore:
         r = self._cmd(*args)
         return r == "OK"
 
-    def ireset(self, name: str) -> bool:
-        """IRESET name. Reset instrument. Returns True."""
-        r = self._cmd("IRESET", name)
+    def ireconnect(self, name: str) -> bool:
+        """IRECONNECT name. Close and reopen the connection to the instrument.
+
+        The only way out of FAULT. Returns True.
+        """
+        r = self._cmd("IRECONNECT", name)
         return r == "OK"
 
     def iwait(self, name: str) -> bool:
         """IWAIT name. Wait for pending operations (*OPC?). Returns True."""
         r = self._cmd("IWAIT", name)
-        return r == "OK"
-
-    def ialign(self, *names: str) -> bool:
-        """IALIGN name [name ...]. Accept current state. Returns True."""
-        if not names:
-            raise ValueError("at least one instrument name required")
-        r = self._cmd("IALIGN", *names)
         return r == "OK"
 
     # ------------------------------------------------------------------
@@ -702,14 +674,14 @@ class Pipeline:
     Commands are buffered locally and sent together on execute().
     Each method returns the Pipeline itself for optional chaining.
 
-    Introspection/mode commands (DUMP, JOURNAL, MONITOR, SUBSCRIBE,
+    Introspection/mode commands (JOURNAL, MONITOR, SUBSCRIBE,
     UNSUBSCRIBE) are blocked — they don't belong in batch operations.
     """
 
     # Commands that cannot be used in a pipeline
     _BLOCKED: frozenset[str] = frozenset({
-        "DUMP", "JOURNAL", "MONITOR", "SUBSCRIBE", "UNSUBSCRIBE",
-        "IINFO", "IRESOURCES", "IPING", "ILOCKED", "DRIVER",
+        "JOURNAL", "MONITOR", "SUBSCRIBE", "UNSUBSCRIBE",
+        "IRESOURCES", "DRIVER",
     })
 
     def __init__(self, conn: Connection):
@@ -858,28 +830,11 @@ class Pipeline:
     def ilist(self) -> Pipeline:
         return self._queue(self._parse_list, "ILIST")
 
-    def bench(self) -> Pipeline:
-        def parse(r):
-            if not r:
-                return []
-            if isinstance(r, str):
-                r = [r]
-            result = []
-            for entry in r:
-                parts = entry.split()
-                d = {"name": parts[0], "state": parts[1]}
-                for p in parts[2:]:
-                    k, v = p.split("=", 1)
-                    d[k] = v
-                result.append(d)
-            return result
-        return self._queue(parse, "BENCH")
+    def btake(self) -> Pipeline:
+        return self._queue(json.loads, "BTAKE")
 
-    def ilock(self, *instruments: str) -> Pipeline:
-        return self._queue(self._parse_ok, "ILOCK", *instruments)
-
-    def iunlock(self, *instruments: str) -> Pipeline:
-        return self._queue(self._parse_ok, "IUNLOCK", *instruments)
+    def brelease(self) -> Pipeline:
+        return self._queue(self._parse_ok, "BRELEASE")
 
     def iinit(self, name: str, config_path: str | None = None,
               selftest: bool = False) -> Pipeline:
@@ -924,8 +879,8 @@ class Pipeline:
         instrument, res_target = target.split(" ", 1)
         return self._queue(self._parse_identity, "ISAVE", instrument, res_target, file_path)
 
-    def ireset(self, name: str) -> Pipeline:
-        return self._queue(self._parse_ok, "IRESET", name)
+    def ireconnect(self, name: str) -> Pipeline:
+        return self._queue(self._parse_ok, "IRECONNECT", name)
 
     def iwait(self, name: str) -> Pipeline:
         return self._queue(self._parse_ok, "IWAIT", name)
@@ -954,9 +909,6 @@ class Pipeline:
         if instrument:
             args.append(instrument)
         return self._queue(self._parse_list, *args)
-
-    def ialign(self, *names: str) -> Pipeline:
-        return self._queue(self._parse_ok, "IALIGN", *names)
 
     # -- MEAS commands ---
 

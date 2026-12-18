@@ -7,7 +7,7 @@
 IWATCH registers a background task that periodically reads a resource. With
 MIN/MAX thresholds the watch is a guard: when the value goes out of range,
 or the value can no longer be read, the server runs the actions declared with
-the guard and latches the owner session.
+the guard and latches the bench.
 
 This is the only activity that runs in parallel to the commands of the
 controller, and the reason is safety: the reflex (read, compare, switch off)
@@ -18,10 +18,10 @@ DO NONE is the explicit "tell and nothing else": the event GUARD_SIGNAL is
 sent once per excursion, nothing is switched off and nobody is latched.
 
 What happens on a trip (any other DO), in this order:
-  1. the owner session is latched: its instrument commands are refused with
-     the cause until it sends BCLEAR;
+  1. the bench is latched: the instrument commands of the controller are
+     refused with the cause until it sends BCLEAR;
   2. the actions run, in the order they were written. If one fails, every
-     source of the owner is switched off;
+     source of the bench is switched off;
   3. the events are sent.
 The guard that tripped stays disarmed until BCLEAR; the others stay armed.
 
@@ -38,13 +38,14 @@ import time
 from dataclasses import dataclass, field
 
 from .instruments import InstrumentState
+from .journal import get_journal
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class Trip:
-    """A guard that fired. Kept until the owner session confirms (BCLEAR)."""
+    """A guard that fired. Kept until the controller confirms (BCLEAR)."""
     instrument: str
     resource: str
     cause: str
@@ -70,9 +71,8 @@ class WatchEntry:
     max_val: float | None
     task: asyncio.Task | None = None
     actions: list[list[str]] = field(default_factory=list)
-    owner: int | None = None     # session that declared it
     signal_only: bool = False    # DO NONE: send the event, nothing else
-    # Disarmed: until the owner confirms (BCLEAR) or, for a signal-only
+    # Disarmed: until the controller confirms (BCLEAR) or, for a signal-only
     # guard, until the value is back in range
     tripped: bool = False
 
@@ -87,15 +87,14 @@ class WatchManager:
     def __init__(self):
         # {instrument_name: {resource_name: WatchEntry}}
         self._watches: dict[str, dict[str, WatchEntry]] = {}
-        # {session_id: [Trip, ...]} — not empty means the session is latched
-        self._trips: dict[int, list[Trip]] = {}
+        # Unconfirmed trips — not empty means the bench is latched
+        self._trips: list[Trip] = []
         # Event tasks in flight (a reference keeps them from being collected)
         self._sending: set[asyncio.Task] = set()
 
     def start(self, inst, resource: str, interval_ms: int,
               min_val: float | None, max_val: float | None,
               actions: list[list[str]] | None = None,
-              owner: int | None = None,
               signal_only: bool = False) -> None:
         """Start (or replace) a watch for instrument:resource."""
         # Cancel existing watch on same resource
@@ -108,7 +107,6 @@ class WatchManager:
             min_val=min_val,
             max_val=max_val,
             actions=list(actions or []),
-            owner=owner,
             signal_only=signal_only,
         )
         entry.task = asyncio.create_task(
@@ -127,13 +125,13 @@ class WatchManager:
         return False
 
     def stop_instrument(self, instrument: str) -> None:
-        """Stop all watches on an instrument (called before IUNLOCK/IREMOVE)."""
+        """Stop all watches on an instrument (IUNWATCH name ALL, IREMOVE)."""
         entries = self._watches.pop(instrument, {})
         for entry in entries.values():
             entry.task.cancel()
 
     def stop_all(self) -> None:
-        """Cancel all watch tasks and drop every latch (server shutdown)."""
+        """Cancel all watch tasks and drop the latch (bench lost, shutdown)."""
         for entries in self._watches.values():
             for entry in entries.values():
                 entry.task.cancel()
@@ -166,24 +164,20 @@ class WatchManager:
 
     # -- Trip latch ----------------------------------------------------
 
-    def trip_for(self, session_id: int | None) -> Trip | None:
-        """The first unconfirmed trip of a session, or None."""
-        trips = self._trips.get(session_id)
-        return trips[0] if trips else None
+    def trip(self) -> Trip | None:
+        """The first unconfirmed trip, or None."""
+        return self._trips[0] if self._trips else None
 
-    def clear(self, session_id: int | None) -> int:
-        """Confirm the trips of a session (BCLEAR): commands reopen and its
-        guards are armed again. Returns how many trips were confirmed."""
-        count = len(self._trips.pop(session_id, []))
+    def clear(self) -> int:
+        """Confirm the trips (BCLEAR): commands reopen and the guards are
+        armed again. Returns how many trips were confirmed."""
+        count = len(self._trips)
+        self._trips.clear()
         for entries in self._watches.values():
             for entry in entries.values():
-                if entry.owner == session_id and not entry.signal_only:
+                if not entry.signal_only:
                     entry.tripped = False
         return count
-
-    def forget_session(self, session_id: int | None) -> None:
-        """The session is gone: nobody is left to confirm its trips."""
-        self._trips.pop(session_id, None)
 
     # ------------------------------------------------------------------
 
@@ -213,12 +207,12 @@ class WatchManager:
         value = None
         cause = None            # why the guard must fire, if it must
 
-        if inst.state != InstrumentState.READY:
+        if inst.state != InstrumentState.OK:
             # A watch without guard just waits for the instrument to come
             # back. A guard that cannot read is blind: same as over the limit
             if not entry.guarded or entry.tripped:
                 return
-            cause = f"read failed: instrument is {inst.state.value}"
+            cause = f"read failed: instrument is FAULT ({inst.fault_reason})"
         else:
             try:
                 value = await registry._call_driver(
@@ -227,7 +221,7 @@ class WatchManager:
             except asyncio.CancelledError:
                 raise
             except DriverError as e:
-                # A timeout has already set inst → UNRESPONSIVE in _call_driver
+                # A timeout has already set the instrument to FAULT
                 cause = f"read failed: {e}"
             except Exception as e:
                 logger.error(
@@ -272,43 +266,48 @@ class WatchManager:
 
     async def _guard_trip(self, inst, entry: WatchEntry,
                           value: str | None, cause: str) -> Trip:
-        """The reflex: latch the owner, run the actions, switch off on failure."""
+        """The reflex: latch the bench, run the actions, switch off on failure."""
         from .commands import dispatcher
 
         trip = Trip(inst.name, entry.resource, cause, time.time())
         entry.tripped = True
+        where = f"{inst.name} {entry.resource}"
         if entry.signal_only:
             trip.latched = False
             logger.warning(f"Guard signal: {trip.describe()}")
+            get_journal().fact(f"SIGNAL {where}: {cause}")
             return trip
 
         # Latch first: from now on the controller cannot go on unaware
-        self._trips.setdefault(entry.owner, []).append(trip)
+        self._trips.append(trip)
 
         logger.error(f"Guard trip: {trip.describe()}")
+        get_journal().fact(f"TRIP {where}: {cause}")
 
         author = f"guard:{inst.name}:{entry.resource}"
         for action in entry.actions:
-            response = await dispatcher.run_action(action, entry.owner, author)
+            response = await dispatcher.run_action(action, author)
             if response[:1] == b"-":
                 # A protection run halfway is not a state anybody chose:
                 # stop here and switch off every source instead
                 trip.outcome = (f"{' '.join(action)}: "
                                 f"{response[1:].decode().strip()}")
                 if action[0] != "BSAFE":
-                    trip.outcome += "; " + await self._switch_off_sources(entry.owner)
+                    trip.outcome += "; " + await self._switch_off_sources()
                 logger.error(f"Guard {author}: {trip.outcome}")
+                get_journal().fact(
+                    f"TRIP {where}: actions failed: {trip.outcome}")
                 break
         return trip
 
     @staticmethod
-    async def _switch_off_sources(session_id: int | None) -> str:
+    async def _switch_off_sources() -> str:
         """Fallback of a failed action. Returns what happened, for the record."""
         from .instruments import get_registry
         registry = get_registry()
-        if not registry.sources_of(session_id):
+        if not registry.sources():
             return "no source instrument to switch off"
-        failed = await registry.safe_sources(session_id)
+        failed = await registry.safe_sources()
         if failed:
             return "; ".join(error for _, error in failed)
         return "every source switched off instead"
@@ -330,7 +329,6 @@ class WatchManager:
                 cause=trip.cause,
                 actions=[" ".join(a) for a in entry.actions],
                 safe_state=trip.outcome,
-                session=entry.owner,
             )
 
     def _send_later(self, coro) -> None:

@@ -127,7 +127,7 @@ class TestJournalModule:
             status="ok",
         )
         s = e.to_str()
-        assert "1000000.123456" in s
+        assert s.startswith(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1000000)) + ".123 ")
         assert "[test]" in s
         assert "KSET foo bar" in s
         assert "ok" in s
@@ -309,6 +309,7 @@ class TestJournalDispatchIntegration:
     @pytest.mark.asyncio
     async def test_dispatch_records_command(self, reset_journal):
         j = reset_journal
+        await dispatcher.dispatch(["BTAKE"], {"session_id": 1})
         await dispatcher.dispatch(["KSET", "testkey", "testval"],
                                   {"session_id": 1})
         assert len(j) >= 1
@@ -319,15 +320,17 @@ class TestJournalDispatchIntegration:
     @pytest.mark.asyncio
     async def test_dispatch_records_error(self, reset_journal):
         j = reset_journal
+        await dispatcher.dispatch(["BTAKE"], {"session_id": 1})
         await dispatcher.dispatch(["KSET"],  # missing args → error
                                   {"session_id": 1})
         entries = j.all()
         assert len(entries) >= 1
-        assert entries[-1].status == "error"
+        assert entries[-1].status == "ERR wrong number of arguments for 'KSET' command"
 
     @pytest.mark.asyncio
     async def test_dispatch_skips_ping(self, reset_journal):
         j = reset_journal
+        await dispatcher.dispatch(["BTAKE"], {"session_id": 1})
         j.clear()
         await dispatcher.dispatch(["PING"], {"session_id": 1})
         assert len(j) == 0
