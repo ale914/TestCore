@@ -21,7 +21,7 @@ import re
 import shlex
 import time
 
-from . import corr, pymod
+from . import corr, pyhost
 from .model import (BLOCK_START, LOOPABLE, LOOPS, FUNCS, FMT_RE, Sequence, analyze_blocks,
                     check_group, check_text, coerce, expr_names, expr_source, field_used,
                     format_value, judge, python_inputs, start_value, string_match)
@@ -83,6 +83,7 @@ class Frame:
         self.loop_vars = []   # targets of active For/ForEach (for result context)
         self.loops = {}       # pc of an active For/ForEach/While -> [name, iteration, total or None]
         self.iteration = None  # (k, n) while a step loop runs
+        self.jump = None      # index of the step set as next in a pause (Next step here)
 
 
 class Engine:
@@ -90,12 +91,13 @@ class Engine:
         self.ws = ws
         self.link = link        # tc.TcLink: the control connection and the events of TestCore
         self.log = log          # log(text, level)
+        self.python = pyhost.PyHost(log)    # the process of the Python steps
         self.ask = ask          # ask(text, buttons, want_input) -> (ok, value)
         self.frames = []
         self.file_globals = {}
         self.bench_vars = {}
         self.results = []        # rows of the Results table (also written to the DB)
-        self.messages = []       # Log steps, errors, operator decisions, steps not executed
+        self.messages = []       # Log steps, errors, interactive actions, steps not executed
         self.recorder = None     # db.Recorder, or None (no database)
         self.step_result = {}   # step.id -> (value, status)
         self.step_time = {}     # step.id -> seconds
@@ -124,13 +126,24 @@ class Engine:
         self.serial = ""
         self.auto_session = False
         self.uut = self._new_uut()
+        # Run selected while paused: the selected rows run in the context of the paused frame,
+        # then the run is paused again where it was. Recorded (results and messages marked
+        # Interactive), not counted in the UUT outcome.
+        self.inter = None
+        self.bp_note = ""        # why the last breakpoint stopped (its condition, a watch)
+        self.watch_last = {}     # watch id -> last value seen (the watches are in the GUI)
 
     @staticmethod
     def _new_uut():
         return {"PASS": 0, "FAIL": 0, "Recorded": 0, "Error": 0, "Tripped": 0, "forced": 0,
-                "term": False}
+                "interactive": 0, "term": False}
 
-    def uut_status(self):
+    def _tally(self, key):
+        """Count into the UUT outcome; what runs interactively is recorded, not counted."""
+        if self.inter is None:
+            self.uut[key] += 1
+
+    def uut_outcome(self):
         u = self.uut
         if u["term"]:
             return "Terminated"
@@ -355,7 +368,7 @@ class Engine:
         ns = dict(FUNCS)
         ns.update({"Params": NS(frame.params), "Locals": NS(frame.locals),
                    "FileVars": NS(self.file_globals[frame.file.name]),
-                   "Bench": NS(self.bench_vars), "uut_status": self.uut_status,
+                   "BenchVars": NS(self.bench_vars), "uut_outcome": self.uut_outcome,
                    "TC": NS({"tripped": self.trip is not None, "trip": self.trip or ""}),
                    "True": True, "False": False, "None": None})
         return ns
@@ -369,8 +382,8 @@ class Engine:
             init = lambda vs: {v.name: coerce(v.type, start_value(v)) for v in vs}
             ns = dict(FUNCS)
             ns.update({"Params": NS(init(seq.params)), "Locals": NS(init(seq.locals)),
-                       "FileVars": NS(init(file.globals)), "Bench": NS(init(self.ws.bench.variables)),
-                       "uut_status": lambda: "Passed", "TC": NS({"tripped": False, "trip": ""}),
+                       "FileVars": NS(init(file.globals)), "BenchVars": NS(init(self.ws.bench.variables)),
+                       "uut_outcome": lambda: "Passed", "TC": NS({"tripped": False, "trip": ""}),
                        "True": True, "False": False, "None": None})
         used = {}
         for ref in expr_names(expr):
@@ -416,6 +429,8 @@ class Engine:
         self.resume_at = None
         self.in_step = False
         self.stop_cause = None
+        self.inter = None
+        self.watch_last = {}
         self.link.pending_events()          # what happened before this run is not about it
         self.serial = ""            # UUT serial of this run (set by DB Open)
         self.db_outcome = None      # set by DB Close
@@ -434,10 +449,10 @@ class Engine:
         self.finished = False
 
     def _auto_take(self, gen):
-        """Without the UUT flow the engine takes the bench (its Take step is not there); the
+        """Without the flow the engine takes the bench (its Take step is not there); the
         end of the run releases it. A refusal (bench in use by another program) is the error of
         the run."""
-        self.label("no UUT flow → the engine takes the bench", "session")
+        self.label("no flow → the engine takes the bench", "session")
         try:
             self._take()
         except DriverError as e:
@@ -453,15 +468,23 @@ class Engine:
             if self.stop_cause and not self.terminating:
                 cause, self.stop_cause = self.stop_cause, None
                 self._stopping(cause)
-                self.gen.throw(TerminateRun(cause))
+                self._throw(TerminateRun(cause))
             elif self.resume_at is not None and time.perf_counter() < self.resume_at:
                 return True                 # a Wait step: the run stays on it, the GUI goes on
+            elif self.inter is not None:
+                try:
+                    next(self.inter)
+                except StopIteration:
+                    self.inter = None
+                except TerminateRun as e:   # a stop during the interactive rows: now the run
+                    self.inter = None
+                    self.gen.throw(e)
             else:
                 next(self.gen)
             return True
         except StopIteration:
             self.finished = True
-            self.outcome = self.outcome or "Completed"
+            self.outcome = self.outcome or self.uut_outcome()
         except TerminateRun as e:
             self.finished = True
             self.outcome = f"Terminated ({e})"
@@ -471,6 +494,138 @@ class Engine:
         self.frames = []
         self._end()
         return False
+
+    def _throw(self, exc):
+        """A stop goes first to the interactive rows (their calls run their Cleanup), then to the run."""
+        if self.inter is not None:
+            try:
+                self.inter.throw(exc)
+                return                      # a Cleanup row of a call: advance() goes on with it
+            except StopIteration:
+                pass
+            except TerminateRun as e:
+                exc = e
+            self.inter = None
+        self.gen.throw(exc)
+
+    # --- debugging while paused ---------------------------------------------------
+    def break_here(self):
+        """At a pause point: True when the breakpoint of the row stops the run. With a condition,
+        only when it is true; a condition that cannot be evaluated stops, and says why (bp_note)."""
+        self.bp_note = ""
+        fr = self.frames[-1] if self.frames else None
+        s = fr.step if fr is not None else None
+        if s is None or not s.breakpoint:
+            return False
+        cond = s.bp_cond.strip()
+        if cond:
+            try:
+                if not self.eval(fr, cond):
+                    return False
+            except StepError as e:
+                self.bp_note = f"condition not evaluated: {e}"
+                return True
+        if cond:
+            self.bp_note = f"{cond} is true"
+        return True
+
+    # Watches: expressions the GUI shows at every pause; one can stop the run when its value
+    # changes or when it becomes true. A watch is a dict: id, expr, brk ("none", "change",
+    # "true"), file and seq (the sequence or file whose variables it reads, or None).
+    def _watch_frame(self, w):
+        """The innermost frame where the watch can be read, or None (its sequence is not running)."""
+        for f in reversed(self.frames):
+            if (w.get("file") is None or f.file.name == w["file"]) and (w.get("seq") is None or f.seq.name == w["seq"]):
+                return f
+        return None
+
+    def watch_value(self, w):
+        """(True, value) or (False, why not)."""
+        fr = self._watch_frame(w)
+        if fr is None:
+            return False, "not running" if self.frames else "no run"
+        try:
+            return True, self.eval(fr, w["expr"])
+        except StepError as e:
+            return False, str(e)
+
+    def check_watches(self, watches):
+        """At a pause point, after a step: the text of the watches that stop the run, or "".
+        A value read for the first time (the run started, its sequence was called) is the
+        starting point, not a change; "true" stops when the value goes from false to true."""
+        hits = []
+        for w in watches:
+            ok, v = self.watch_value(w)
+            if not ok:
+                self.watch_last.pop(w["id"], None)
+                continue
+            had, prev = w["id"] in self.watch_last, self.watch_last.get(w["id"])
+            self.watch_last[w["id"]] = v
+            if not had:
+                continue
+            if w["brk"] == "change" and v != prev:
+                hits.append(f"{w['expr']}: {format_value(prev)} → {format_value(v)}")
+            elif w["brk"] == "true" and bool(v) and not bool(prev):
+                hits.append(f"{w['expr']} became true")
+        return "; ".join(hits)
+
+    def run_interactive(self, group, steps):
+        """Run selected while paused: `steps` (rows of the paused sequence, whole blocks) run in
+        the context of the paused frame; advance() runs them, then the run is where it was."""
+        fr = self.frames[-1]
+        self.uut["interactive"] += 1
+        names = ", ".join(s.name for s in steps if s.type not in ("Else", "End"))
+        self._msg("warn", f"run interactively while paused: {names}", fr, run_mode="Interactive")
+        self.inter = self._interactive(fr, group, steps)
+
+    def _interactive(self, frame, group, steps):
+        saved = (frame.group, frame.pc, frame.step, frame.iteration, frame.loops, list(frame.loop_vars),
+                 self.last_step)
+        frame.loops = {}                # the loops of the selected rows, not those of the run
+        frame.iteration = None
+        self.label(f"▷ run selected while paused: {len(steps)} step(s) of {frame.seq.name}", "flow")
+        try:
+            yield from self._run_group(frame, group, steps=steps)
+        except StepError:
+            pass                        # already in the log and in the messages
+        finally:
+            frame.group, frame.pc, frame.step, frame.iteration, frame.loops = saved[:5]
+            frame.loop_vars[:] = saved[5]
+            self.last_step = saved[6]
+            self.label(f"▷ back to {frame.seq.name} › {frame.step.name if frame.step else ''}", "flow")
+
+    def jump_refusal(self, group, pc):
+        """Why the row group[pc] cannot be the next of the paused sequence, or None. Same
+        sequence and group, same blocks (not into or out of a For, While or If), not End or Else,
+        not between the iterations of a step with a loop or inside a Wait."""
+        fr = self.frames[-1]
+        if self.inter is not None:
+            return "the selected steps are still running"
+        if self.in_step or fr.iteration is not None:
+            return "the run is inside a step (a Wait, a step with a loop): go to the next step first"
+        if group != fr.group:
+            return f"the run is in {fr.group}, not in {group}"
+        steps = fr.seq.groups[group]
+        if steps[pc].type in ("End", "Else"):
+            return f"{steps[pc].type} is not a step to stop on"
+        info = analyze_blocks(steps)
+
+        def blocks(i):
+            return sorted(a for a, b in info.end_of.items() if a < i <= b)
+        if blocks(pc) != blocks(fr.pc):
+            return "the step is in another block: only steps of the same block (not into or out of a For, While or If)"
+        return None
+
+    def set_next(self, pc):
+        """Next step here: the paused frame goes on from row pc (advance() moves it there,
+        nothing runs). Written in the messages: the record says what the operator did."""
+        fr = self.frames[-1]
+        target = fr.seq.groups[fr.group][pc]
+        self.uut["interactive"] += 1
+        self._msg("warn", f"next step set in the pause: {fr.step.name} → {target.name}", fr,
+                  run_mode="Interactive")
+        self.label(f"↷ next step set in the pause: {target.name}", "flow")
+        fr.jump = pc
 
     def _stopping(self, cause):
         """The bench or the connection to TestCore was lost: the run terminates and its Cleanup
@@ -486,18 +641,19 @@ class Engine:
         self.has_run = True
         self._keep_persistent()
         self._session_close()
+        self.python.close()
         if self.recorder is not None:
-            self.recorder.end(self.run_id, self.db_outcome or self.uut_status(), self.uut)
+            self.recorder.end(self.run_id, self.db_outcome or self.uut_outcome(), self.uut)
 
     def _begin_run(self, kind, entry):
         """The run record: who, where, which file versions, which configuration, which instruments."""
         sha = lambda d: hashlib.sha1(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:12]
         meta = {
             "entry": entry,
-            "files": {f.name: {"kind": "UUT flow" if f.kind == "flow" else "test sequence",
+            "files": {f.name: {"kind": "flow" if f.kind == "flow" else "test sequence",
                                "sha1": sha(f.to_dict())} for f in self.ws.files()},
             "bench": {"name": self.ws.bench.name, "sha1": sha(self.ws.bench.to_dict())},
-            "config": {"Bench": self.bench_vars, "FileVars": self.file_globals},
+            "config": {"BenchVars": self.bench_vars, "FileVars": self.file_globals},
             "instruments": [{"name": n, "driver": d.get("driver", "")}
                             for n, d in self.ws.bench.instruments.items()],
         }
@@ -531,8 +687,10 @@ class Engine:
         return text, d
 
     def _msg(self, level, text, frame=None, s=None, run_mode="Normal"):
-        """A message of the run (Messages tab + DB)."""
+        """A message of the run (Log tab + DB)."""
         ctx, ctx_d = self._ctx(frame) if frame is not None else ("", {})
+        if self.inter is not None:
+            run_mode = "Interactive"
         m = {"run": self.run_id, "exec": self.exec_id, "serial": self.serial or "-",
              "seq": frame.seq.name if frame is not None else "", "step": s.name if s is not None else "",
              "sid": s.id if s is not None else "", "level": level, "text": text, "run_mode": run_mode,
@@ -542,11 +700,11 @@ class Engine:
             self.recorder.message(self.run_id, m)
 
     def _keep_persistent(self):
-        """Persistent FileVars/Bench variables: the run's final value is kept as the start value
-        of the next run (station state file); the declared value in the files does not change."""
+        """Persistent FileVars/BenchVars variables: the run's final value is kept as the start value
+        of the next run (state/kept_values.json); the declared value in the files does not change."""
         self.kept = []
         stores = [("FileVars", f.globals, self.file_globals.get(f.name, {})) for f in self.ws.files()]
-        stores.append(("Bench", self.ws.bench.variables, self.bench_vars))
+        stores.append(("BenchVars", self.ws.bench.variables, self.bench_vars))
         for scope, decls, store in stores:
             for v in decls:
                 if v.persistent and v.name in store and store[v.name] != start_value(v):
@@ -554,26 +712,33 @@ class Engine:
                     self.kept.append(f"{scope}.{v.name}")
                     self.label(f"kept {scope}.{v.name} = {format_value(v.kept)}", "db")
 
+    def _user_stop(self):
+        self.terminating = True
+        self.uut["term"] = True
+        self.log("Stop requested → running Cleanup", "warn")
+        self._msg("warn", "stop requested: running Cleanup")
+        self.label("■ stop requested → run Cleanup", "stop")
+
     def terminate(self):
         if self.finished:
             return
         self.uut["term"] = True
         if self.terminating:
-            self.log("Abort: cleanup skipped", "error")
-            self._msg("error", "abort by the operator: cleanup skipped")
-            self.label("■ abort: cleanup skipped", "stop")
+            self.log("Second stop: cleanup skipped", "error")
+            self._msg("error", "second stop: cleanup skipped")
+            self.label("■ second stop: cleanup skipped", "stop")
+            if self.inter is not None:
+                self.inter.close()
+                self.inter = None
             self.gen.close()
             self.finished = True
-            self.outcome = "Aborted"
+            self.outcome = "Terminated (cleanup skipped)"
             self.frames = []
             self._end()
             return
-        self.terminating = True
-        self.log("Stop requested → running Cleanup", "warn")
-        self._msg("warn", "stop requested by the operator: running Cleanup")
-        self.label("■ stop requested → run Cleanup", "stop")
+        self._user_stop()
         try:
-            self.gen.throw(TerminateRun("user stop"))
+            self._throw(TerminateRun("user stop"))
         except StopIteration:
             self.finished = True
             self.outcome = self.outcome or "Terminated (user stop)"
@@ -611,10 +776,10 @@ class Engine:
             self.frames.pop()
 
     def _count(self, s):
-        """Count the final status of a step into the UUT result."""
+        """Count the final status of a step into the UUT outcome."""
         st = self.step_result.get(s.id, ("", ""))[1]
         if st in self.uut:
-            self.uut[st] += 1
+            self._tally(st)
 
     def _not_executed(self, frame, s, status):
         """Run mode Skip / Force: a Test leaves its DB row (no value), any other step a message."""
@@ -627,10 +792,11 @@ class Engine:
 
     def _count_error(self, step_type):
         if step_type not in CALL_TYPES:          # the failing inner step was already counted
-            self.uut["Error"] += 1
+            self._tally("Error")
 
-    def _run_group(self, frame, group, cleanup=False):
-        steps = frame.seq.groups[group]
+    def _run_group(self, frame, group, cleanup=False, steps=None):
+        """The rows of a group (or `steps`, the steps run interactively while paused)."""
+        steps = frame.seq.groups[group] if steps is None else steps
         if steps:
             self.label(f"{frame.seq.name} · {group}", "group")
         info = analyze_blocks(steps)
@@ -641,6 +807,9 @@ class Engine:
             s = steps[pc]
             frame.group, frame.pc, frame.step = group, pc, s
             yield frame
+            if frame.jump is not None:          # Next step here: go on from that row
+                pc, frame.jump = frame.jump, None
+                continue
             t = s.type
             t0 = self.elapsed
             skip_to = info.end_of.get(pc, pc) + 1 if t in BLOCK_START else pc + 1
@@ -656,8 +825,8 @@ class Engine:
             if s.run_mode in ("Force Pass", "Force Fail"):       # not executed: status set directly
                 st = "PASS" if s.run_mode == "Force Pass" else "FAIL"
                 self._res(s, "", st)
-                self.uut[st] += 1
-                self.uut["forced"] += 1
+                self._tally(st)
+                self._tally("forced")
                 self.label(f"{'P' if st == 'PASS' else 'F'} {s.name}: run mode {s.run_mode} (not executed)", "flow")
                 self._not_executed(frame, s, st)
                 self.step_time[s.id] = 0.0
@@ -749,7 +918,7 @@ class Engine:
                 elif t == "End":
                     st = info.start_of[pc]
                     pc = st if steps[st].type in LOOPS else pc + 1
-                elif t == "Break":
+                elif t == "Exit Loop":
                     lp = info.loop_of_break[pc]
                     loop_state.pop(lp, None)
                     frame.loops.pop(lp, None)
@@ -909,7 +1078,7 @@ class Engine:
         (SCPI, e.g. "-41.2,-40.8,-42.0") is split; a text is never split (*IDN? has commas)."""
         if isinstance(val, (list, tuple)):
             return list(val)
-        if group in ("Numeric", "None") and isinstance(val, str):
+        if group in ("Number", "None") and isinstance(val, str):
             try:                            # TestCore answers with text: a number is a number
                 return [float(x) for x in val.split(",")] if "," in val else float(val)
             except ValueError:
@@ -920,13 +1089,13 @@ class Engine:
     def _judge_one(comp, group, v, lim, expected, ignore_case):
         if group == "None":
             return "Recorded"
-        if group == "Numeric":
+        if group == "Number":
             try:
                 x = float(v)
             except (TypeError, ValueError):
-                raise StepError(f"value {format_value(v)!r} is not a number: use a Text check")
+                raise StepError(f"value {format_value(v)!r} is not a number: use a String check")
             return judge(comp, x, **lim)
-        if group == "Text":
+        if group == "String":
             try:
                 ok = string_match(comp, v if isinstance(v, str) else format_value(v), expected, ignore_case)
             except re.error as e:
@@ -950,11 +1119,11 @@ class Engine:
         val = self._source(frame, p)
         val, note = self._correct(frame, p, val)
         lim, expected = {}, ""
-        if group == "Numeric":
+        if group == "Number":
             lim = {k: self._limit(frame, p, k) for k in ("low", "high", "nominal", "tol") if field_used(s, k)}
             if all(v is None for v in lim.values()):
                 group = "None"                   # a range without limits: characterization datum
-        elif group == "Text":
+        elif group == "String":
             e = self.eval(frame, p["expected"])
             expected = e if isinstance(e, str) else format_value(e)
         items = self._items(val, group)
@@ -972,7 +1141,7 @@ class Engine:
             stats.append(st)
             self._db_row(frame, s, v, unit, st, comp if group != "None" else "", limits,
                          f"item={k + 1}/{len(values)}" if is_list else "", lim,
-                         expected if group == "Text" else None, corr=note.strip(" ()"))
+                         expected if group == "String" else None, corr=note.strip(" ()"))
         status = "FAIL" if "FAIL" in stats else "PASS" if "PASS" in stats else "Recorded"
         if p.get("target"):
             self.set_var(frame, p["target"], items)
@@ -994,7 +1163,7 @@ class Engine:
             raise StepError(f"correction {name} is not defined in the bench")
         at = (p.get("corr_at") or "").strip()
         x = self.eval(frame, at) if at else None
-        items = self._items(val, "Numeric")
+        items = self._items(val, "Number")
         try:
             out = corr.apply(formula, items, x, FUNCS)
         except Exception as e:
@@ -1007,6 +1176,8 @@ class Engine:
         """One DB row per judged value, with the loop context (and the item of a list)."""
         p = s.props
         ctx, ctx_d = self._ctx(frame, item)
+        if self.inter is not None:
+            run_mode = "Interactive"
         row = {
             "run": self.run_id, "serial": self.serial or "-",
             "seq": frame.seq.name, "step": s.name, "sid": s.id, "exec": self.exec_id, "name": p["result"],
@@ -1017,6 +1188,31 @@ class Engine:
         self.results.append(row)
         if self.recorder is not None:
             self.recorder.result(self.run_id, row)
+
+    def _python(self, frame, s, mod, fn, kwargs):
+        """The function of a Python step, in the process of the interpreter of the bench."""
+        decl = self.ws.bench.python
+        err = pyhost.declaration_error(decl)
+        if err:
+            raise StepError(err)
+        sec = decl["timeout_s"]
+        own = (s.props.get("timeout") or "").strip()
+        if own:
+            sec = self.eval(frame, own)
+            if isinstance(sec, bool) or not isinstance(sec, (int, float)) or not 0 < sec < float("inf"):
+                raise StepError(f"timeout must be a number of seconds > 0, not {format_value(sec)}")
+        try:
+            return self.python.call(decl["interpreter"], mod, fn, kwargs, sec)
+        except pyhost.PythonError as e:
+            for line in e.traceback.splitlines():
+                self.log(f"  {line}", "error")
+            raise StepError(str(e))
+        except pyhost.PythonStopped:
+            self._res(s, "", "Stopped")
+            if self.terminating:            # a second Stop, during the Cleanup
+                raise StepError(f"{mod}.{fn}: ended by Stop")
+            self._user_stop()
+            raise TerminateRun("user stop")
 
     def _action(self, frame, s):
         p, t = s.props, s.type
@@ -1068,12 +1264,7 @@ class Engine:
             elif t == "Python":
                 mod, fn = p["module"].strip(), p["function"].strip()
                 kwargs = {k: self.eval(frame, x) for k, x in (p.get("inputs") or {}).items() if (x or "").strip()}
-                try:
-                    out = pymod.call(mod, fn, (), kwargs)
-                except pymod.ModuleError as e:
-                    raise StepError(str(e))
-                except Exception as e:
-                    raise StepError(f"{mod}.{fn} raised {type(e).__name__}: {e}")
+                out = self._python(frame, s, mod, fn, kwargs)
                 for k, tgt in (p.get("outputs") or {}).items():
                     if not (tgt or "").strip():
                         continue

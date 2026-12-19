@@ -5,3 +5,4 @@ state/
 test_output/
 data/*.db
 __pycache__/
+*.tmp

@@ -1,0 +1,370 @@
+{
+  "format": "tcseq/0.1",
+  "name": "flow.tcseq",
+  "kind": "flow",
+  "entry": "Run",
+  "globals": [
+    {
+      "name": "serial",
+      "type": "String",
+      "value": ""
+    },
+    {
+      "name": "last_serial",
+      "type": "String",
+      "value": "",
+      "persistent": true
+    }
+  ],
+  "sequences": [
+    {
+      "name": "Run",
+      "description": "Entry point: one UUT, sequential execution. Cleanup always closes the DB record with the UUT outcome and releases the bench.",
+      "params": [],
+      "locals": [],
+      "steps": {
+        "Setup": [
+          {
+            "id": "75f890f4",
+            "type": "Hook",
+            "name": "BenchSetup",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "hook": "BenchSetup",
+              "params": {}
+            }
+          }
+        ],
+        "Main": [
+          {
+            "id": "36c0d311",
+            "type": "Hook",
+            "name": "BeforeUUT",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "hook": "BeforeUUT",
+              "params": {
+                "serial": "FileVars.serial"
+              }
+            }
+          },
+          {
+            "id": "eb0bc581",
+            "type": "DB Open",
+            "name": "Open DB run",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "serial": "FileVars.serial"
+            }
+          },
+          {
+            "id": "df0826c2",
+            "type": "Hook",
+            "name": "Entry",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "hook": "Entry",
+              "params": {
+                "serial": "FileVars.serial"
+              }
+            }
+          },
+          {
+            "id": "f2e632df",
+            "type": "Hook",
+            "name": "AfterUUT",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "hook": "AfterUUT",
+              "params": {}
+            }
+          }
+        ],
+        "Cleanup": [
+          {
+            "id": "e9281722",
+            "type": "DB Close",
+            "name": "Close DB run (UUT outcome)",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "status": "uut_outcome()"
+            }
+          },
+          {
+            "id": "7f1356b8",
+            "type": "Hook",
+            "name": "BenchCleanup",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "hook": "BenchCleanup",
+              "params": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "BenchSetup",
+      "description": "Default: lock and initialize the whole bench. The test sequence file may override it (e.g. warm-up, self-check, config files).",
+      "params": [],
+      "locals": [
+        {
+          "name": "idn",
+          "type": "String",
+          "value": ""
+        },
+        {
+          "name": "t_amb",
+          "type": "Number",
+          "value": 0.0
+        }
+      ],
+      "steps": {
+        "Setup": [],
+        "Main": [
+          {
+            "id": "12358198",
+            "type": "Take",
+            "name": "Take bench",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          },
+          {
+            "id": "601ec58f",
+            "type": "Init",
+            "name": "Initialize instruments",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instruments": "*",
+              "config": ""
+            }
+          },
+          {
+            "id": "4ad42ce8",
+            "type": "Raw",
+            "name": "SA identity",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "sa",
+              "command": "*IDN?",
+              "target": "Locals.idn"
+            }
+          },
+          {
+            "id": "faa15198",
+            "type": "Tag",
+            "name": "SA firmware",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "key": "sa_idn",
+              "value": "Locals.idn"
+            }
+          },
+          {
+            "id": "9b0c7643",
+            "type": "Read",
+            "name": "Ambient temperature",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "temp1",
+              "resource": "TEMP",
+              "corr": "none",
+              "corr_at": "",
+              "target": "Locals.t_amb"
+            }
+          },
+          {
+            "id": "a629d63e",
+            "type": "Tag",
+            "name": "Ambient",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "key": "ambient_temp_C",
+              "value": "round(Locals.t_amb, 1)"
+            }
+          }
+        ],
+        "Cleanup": []
+      }
+    },
+    {
+      "name": "BeforeUUT",
+      "description": "Default: ask the operator for the serial number, proposing the last one + 1. The test sequence file may override it (barcode, MES lookup, …).",
+      "params": [
+        {
+          "name": "serial",
+          "type": "String",
+          "value": "",
+          "direction": "out",
+          "required": false,
+          "description": "Serial entered by the operator"
+        }
+      ],
+      "locals": [
+        {
+          "name": "proposed",
+          "type": "String",
+          "value": ""
+        }
+      ],
+      "steps": {
+        "Setup": [],
+        "Main": [
+          {
+            "id": "611f0cc7",
+            "type": "Python",
+            "name": "Propose serial",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "module": "serials",
+              "function": "next_serial",
+              "inputs": {
+                "last": "FileVars.last_serial"
+              },
+              "outputs": {
+                "return": "Locals.proposed"
+              }
+            }
+          },
+          {
+            "id": "21e22e68",
+            "type": "Message",
+            "name": "UUT serial",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "UUT serial number",
+              "buttons": "OK/Cancel",
+              "target": "Params.serial",
+              "default": "Locals.proposed"
+            }
+          },
+          {
+            "id": "53f3c71f",
+            "type": "Assign",
+            "name": "Remember serial",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "target": "FileVars.last_serial",
+              "expr": "Params.serial"
+            }
+          }
+        ],
+        "Cleanup": []
+      }
+    },
+    {
+      "name": "AfterUUT",
+      "description": "Default: log the UUT outcome.",
+      "params": [],
+      "locals": [],
+      "steps": {
+        "Setup": [],
+        "Main": [
+          {
+            "id": "b339c8a2",
+            "type": "Log",
+            "name": "UUT outcome",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "UUT {FileVars.serial}: {uut_outcome()}"
+            }
+          }
+        ],
+        "Cleanup": []
+      }
+    },
+    {
+      "name": "BenchCleanup",
+      "description": "Default: release the bench (TC applies safe_state).",
+      "params": [],
+      "locals": [],
+      "steps": {
+        "Setup": [],
+        "Main": [
+          {
+            "id": "6d956bc3",
+            "type": "Release",
+            "name": "Release bench",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          }
+        ],
+        "Cleanup": []
+      }
+    }
+  ]
+}

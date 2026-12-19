@@ -1,9 +1,9 @@
-"""Results database: one SQLite file per station, three tables, the same for every kind of test.
+"""Results database: one SQLite file per bench, three tables, the same for every kind of test.
 
-    run      one row per execution (UUT run with the UUT flow, or a debug run of a sequence)
+    run      one row per execution (UUT run with the flow, or a debug run of a sequence)
     result   one row per value recorded by a Test step (a list gives one row per item); the value
              is the corrected one when the step has a correction (column corr says which)
-    message  Log steps, step errors, operator decisions, steps not executed because of the run mode
+    message  Log steps, step errors, interactive actions, steps not executed because of the run mode
     tag      Tag steps: key = value about the run (operator, notes, ambient temperature, FW …)
 
 The kind of test is just the `check_` column of a result: there is no table per test type.
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS run (
   id         INTEGER PRIMARY KEY,
   kind       TEXT,      -- uut | sequence | steps
   serial     TEXT,      -- NULL for debug runs
-  station    TEXT,
+  bench      TEXT,
   operator   TEXT,
   started    TEXT,
   ended      TEXT,
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS result (
   check_     TEXT,      -- GELE, LE, EQ, CONTAINS, TRUE, LOG, ...
   low REAL, high REAL, nominal REAL, tol REAL, expected TEXT,
   status     TEXT,      -- PASS | FAIL | RECORDED | SKIPPED
-  run_mode   TEXT,      -- Normal | Skip | Force Pass | Force Fail
+  run_mode   TEXT,      -- Normal | Skip | Force Pass | Force Fail | Interactive (run while paused)
   ctx        TEXT,      -- JSON: loop variables, iter, item
   t          TEXT,
   corr       TEXT       -- correction applied to value, e.g. "sa_in @ 900000000" (NULL: none)
@@ -95,10 +95,10 @@ class Recorder:
         self.con.executescript(SCHEMA)
         self.con.commit()
 
-    def begin(self, kind, station, operator, meta):
+    def begin(self, kind, bench, operator, meta):
         cur = self.con.execute(
-            "INSERT INTO run(kind, station, operator, started, meta) VALUES (?,?,?,?,?)",
-            (kind, station, operator, now(), _json(meta)))
+            "INSERT INTO run(kind, bench, operator, started, meta) VALUES (?,?,?,?,?)",
+            (kind, bench, operator, now(), _json(meta)))
         self.con.commit()
         return cur.lastrowid
 

@@ -16,24 +16,24 @@ from dataclasses import dataclass, field
 # Variables
 # ---------------------------------------------------------------------------
 
-SCOPES = ("Params", "Locals", "FileVars", "Bench")
+SCOPES = ("Params", "Locals", "FileVars", "BenchVars")
 # Read-only names of TestCore, set by TCSeq: the trip of a guard, until the sequence confirms it
 # (BCLEAR) or the bench is released.
 TC_NAMES = ("tripped", "trip")
-VAR_TYPES = ("Number", "String", "Boolean", "Array")
+VAR_TYPES = ("Number", "String", "Boolean", "List")
 GROUPS = ("Setup", "Main", "Cleanup")
 
 
 @dataclass
 class Variable:
-    scope: str           # Params | Locals | File | Bench
+    scope: str           # Params | Locals | FileVars | BenchVars
     name: str
     type: str = "Number"
     value: object = 0.0  # initial value (declaration default)
     direction: str = "in"  # only meaningful for Params: in | out
     required: bool = False   # Params "in": the caller must bind it (no default used)
     description: str = ""    # Params: shown to the caller
-    persistent: bool = False  # FileVars/Bench: kept between runs (station state file)
+    persistent: bool = False  # FileVars/BenchVars: kept between runs (state/kept_values.json)
     kept: object = field(default=None, compare=False, repr=False)   # value kept from the last run
 
     def to_dict(self):
@@ -42,7 +42,7 @@ class Variable:
             d["direction"] = self.direction
             d["required"] = self.required
             d["description"] = self.description
-        if self.persistent and self.scope in ("FileVars", "Bench"):
+        if self.persistent and self.scope in ("FileVars", "BenchVars"):
             d["persistent"] = True
         return d
 
@@ -60,7 +60,7 @@ def start_value(v):
 
 
 def default_value(vtype):
-    return {"Number": 0.0, "String": "", "Boolean": False, "Array": []}[vtype]
+    return {"Number": 0.0, "String": "", "Boolean": False, "List": []}[vtype]
 
 
 def coerce(vtype, value):
@@ -75,7 +75,7 @@ def coerce(vtype, value):
         if isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on", "si", "sì")
         return bool(value)
-    if vtype == "Array":
+    if vtype == "List":
         if isinstance(value, str):
             value = ast.literal_eval(value)
         return list(value)
@@ -87,8 +87,8 @@ def parse_value_text(vtype, text):
     text = text.strip()
     if vtype == "String":
         return text
-    if vtype == "Array":
-        return coerce("Array", text or "[]")
+    if vtype == "List":
+        return coerce("List", text or "[]")
     if vtype == "Boolean":
         return coerce("Boolean", text)
     return float(ast.literal_eval(text)) if text else 0.0
@@ -119,7 +119,7 @@ def format_value(v):
 #              corr (none or a correction of the bench), corr_at (the x of the correction)
 
 STEP_TYPES = {
-    # TestCore session (usually in the UUT flow: StationSetup / StationCleanup).
+    # TestCore session (usually in the flow: BenchSetup / BenchCleanup).
     # Take = BTAKE (this TCSeq becomes the controller of the whole bench), Release = BRELEASE
     # (every instrument safe, bench free). There is no per-instrument claim.
     "Take": {"cat": "hw", "fields": []},
@@ -129,7 +129,7 @@ STEP_TYPES = {
     # Any command line of TestCore, as typed in the console: arm a guard (IWATCH … DO …),
     # confirm a trip (BCLEAR), … The reply can go to a variable.
     "Command": {"cat": "hw", "fields": [("line", "Command line", "fmt"),
-                                          ("target", "Store reply in", "var_opt")]},
+                                          ("target", "Store in", "var_opt")]},
     # hardware (TestCore)
     "Write": {"cat": "hw", "fields": [
         ("instrument", "Instrument", "instr"),
@@ -143,7 +143,7 @@ STEP_TYPES = {
         ("target", "Store in", "var")]},
     "Raw": {"cat": "hw", "fields": [
         ("instrument", "Instrument", "instr"),
-        ("command", "Command", "text"),
+        ("command", "Raw command", "text"),
         ("target", "Store in", "var_opt")]},
     # Test: read a value, record it in the DB and, with a check, judge it (PASS / FAIL)
     "Test": {"cat": "meas", "fields": [
@@ -163,7 +163,7 @@ STEP_TYPES = {
         ("tol", "Tolerance", "expr_opt"),
         ("expected", "Expected", "expr"),
         ("ignore_case", "Ignore case", "bool"),
-        ("target", "Also store in", "var_opt")]},
+        ("target", "Store in", "var_opt")]},
     # data / logic
     "Assign": {"cat": "data", "fields": [
         ("target", "Variable", "var"),
@@ -172,13 +172,14 @@ STEP_TYPES = {
         ("module", "Module", "module"),
         ("function", "Function", "function"),
         ("inputs", "Inputs", "py_inputs"),
-        ("outputs", "Outputs", "py_outputs")]},
+        ("outputs", "Outputs", "py_outputs"),
+        ("timeout", "Timeout [s]", "expr_opt")]},
     # flow
     "For": {"cat": "flow", "fields": [
         ("var", "Variable", "var"),
         ("start", "From", "expr"),
         ("stop", "To", "expr"),
-        ("step", "Step", "expr")]},
+        ("step", "Increment", "expr")]},
     "ForEach": {"cat": "flow", "fields": [
         ("var", "Variable", "var"),
         ("items", "List", "expr")]},
@@ -186,12 +187,12 @@ STEP_TYPES = {
     "If": {"cat": "flow", "fields": [("cond", "Condition", "code")]},
     "Else": {"cat": "flow", "fields": []},
     "End": {"cat": "flow", "fields": []},
-    "Break": {"cat": "flow", "fields": []},
+    "Exit Loop": {"cat": "flow", "fields": []},
     # calls
     "Sub Sequence": {"cat": "call", "fields": [
         ("sequence", "Sequence", "seq"),
         ("params", "Parameters", "params_map")]},
-    "Hook": {"cat": "call", "uut_flow_only": True, "fields": [
+    "Hook": {"cat": "call", "flow_only": True, "fields": [
         ("hook", "Hook", "hook"),
         ("params", "Parameters", "params_map")]},
     # misc
@@ -199,7 +200,7 @@ STEP_TYPES = {
     "Message": {"cat": "misc", "fields": [
         ("text", "Text", "fmt"),
         ("buttons", "Buttons", "choice:OK|OK/Cancel"),
-        ("target", "Input → variable", "var_opt"),
+        ("target", "Store in", "var_opt"),
         ("default", "Proposed input", "expr_opt")]},
     "Log": {"cat": "misc", "fields": [("text", "Text", "fmt")]},
     # A piece of information about the run, in the DB (table tag): operator, notes, ambient
@@ -207,16 +208,16 @@ STEP_TYPES = {
     "Tag": {"cat": "misc", "fields": [("key", "Tag", "text"), ("value", "Value", "expr")]},
     # does nothing: a note in the sequence. The name is the comment.
     "Comment": {"cat": "misc", "fields": [("details", "Details", "text")]},
-    "DB Open": {"cat": "db", "uut_flow_only": True, "fields": [
+    "DB Open": {"cat": "db", "flow_only": True, "fields": [
         ("serial", "UUT serial", "expr")]},
-    "DB Close": {"cat": "db", "uut_flow_only": True, "fields": [
+    "DB Close": {"cat": "db", "flow_only": True, "fields": [
         ("status", "Run outcome", "expr")]},
 }
 
 
 BLOCK_START = ("For", "ForEach", "While", "If")
 LOOPS = ("For", "ForEach", "While")
-HOOKS = ("StationSetup", "BeforeUUT", "Entry", "AfterUUT", "StationCleanup")
+HOOKS = ("BenchSetup", "BeforeUUT", "Entry", "AfterUUT", "BenchCleanup")
 LOOPABLE = ("Write", "Read", "Raw", "Test", "Assign", "Python", "Wait", "Log")
 LOOP_MODES = ("None", "Fixed count", "Until pass", "Until fail")
 # Run mode: Skip / Force Pass / Force Fail do not execute the step.
@@ -230,7 +231,7 @@ def run_modes_for(stype):
     """Flow steps can only be skipped (a skipped For/If skips its block); Else/End follow their block."""
     if stype in ("Else", "End", "Comment"):
         return ("Normal",)
-    if stype in BLOCK_START or stype == "Break":
+    if stype in BLOCK_START or stype == "Exit Loop":
         return ("Normal", "Skip")
     return RUN_MODES
 
@@ -249,7 +250,7 @@ TYPE_DEFAULTS = {
              "low": "", "high": "", "nominal": "", "tol": "", "expected": '""',
              "ignore_case": False, "target": ""},
     "Assign": {"target": "", "expr": "0"},
-    "Python": {"module": "rf_utils", "function": "", "inputs": {}, "outputs": {}},
+    "Python": {"module": "rf_utils", "function": "", "inputs": {}, "outputs": {}, "timeout": ""},
     "For": {"var": "", "start": "0", "stop": "10", "step": "1"},
     "ForEach": {"var": "", "items": "[]"},
     "While": {"cond": "False"},
@@ -262,7 +263,7 @@ TYPE_DEFAULTS = {
     "Tag": {"key": "", "value": '""'},
     "Comment": {"details": ""},
     "DB Open": {"serial": "FileVars.serial"},
-    "DB Close": {"status": "uut_status()"},
+    "DB Close": {"status": "uut_outcome()"},
 }
 
 
@@ -278,6 +279,7 @@ class Step:
     run_mode: str = "Normal"         # Normal | Skip | Force Pass | Force Fail
     breakpoint: bool = False
     id: str = field(default_factory=new_id)
+    bp_cond: str = ""                # the breakpoint stops only when this expression is true
 
     @staticmethod
     def make(stype, name=None, **props):
@@ -293,6 +295,8 @@ class Step:
             d["run_mode"] = self.run_mode
         if self.breakpoint:
             d["breakpoint"] = True
+        if self.bp_cond:
+            d["bp_cond"] = self.bp_cond
         return d
 
     @staticmethod
@@ -302,11 +306,12 @@ class Step:
         p.update(copy.deepcopy(TYPE_DEFAULTS.get(stype, {})))
         p.update(d.get("props", {}))
         return Step(stype, d.get("name", ""), p, d.get("run_mode", "Normal"),
-                    d.get("breakpoint", False), d.get("id") or new_id())
+                    d.get("breakpoint", False), d.get("id") or new_id(),
+                    d.get("bp_cond", ""))
 
 
 def default_name(stype):
-    return {"Else": "Else", "End": "End", "Break": "Break", "Comment": "New comment"}.get(stype, stype)
+    return {"Else": "Else", "End": "End", "Comment": "New comment"}.get(stype, stype)
 
 
 @dataclass
@@ -345,10 +350,10 @@ class Sequence:
 @dataclass
 class SeqFile:
     name: str
-    kind: str = "client"           # client = test sequence file | flow = UUT flow
+    kind: str = "client"           # client = test sequence file | flow = flow
     globals: list = field(default_factory=list)  # [Variable] scope File
     sequences: list = field(default_factory=list)
-    entry: str = ""                # UUT flow entry point
+    entry: str = ""                # flow entry point
 
     def seq(self, name):
         for s in self.sequences:
@@ -375,7 +380,7 @@ class Bench:
     """Snapshot of the TestCore bench (what BENCH / IRESOURCES would return)."""
     name: str
     instruments: dict = field(default_factory=dict)  # name -> {driver, resources}
-    variables: list = field(default_factory=list)    # [Variable] scope Bench
+    variables: list = field(default_factory=list)    # [Variable] scope BenchVars
     # Python script run at the end of every run, in its own process (e.g. the CSV report):
     #   python <report> --db <results db> --run <run id> --out <logs folder>
     # A relative path is relative to TCSeq. Empty: nothing runs.
@@ -384,6 +389,9 @@ class Bench:
     #   "sa_in": "value - s21(x, 's2p/cable_B.s2p', 's2p/att_20dB.s2p')"
     # A Read or Test chooses one (default none) and gives x ("Correction at").
     corrections: dict = field(default_factory=dict)
+    # Interpreter and time limit of the Python steps, required if there is one (see pyhost.py):
+    #   {"interpreter": ".venv/Scripts/python.exe", "timeout_s": 10}
+    python: dict = field(default_factory=dict)
 
     def to_dict(self):
         d = {"name": self.name, "instruments": self.instruments,
@@ -392,13 +400,15 @@ class Bench:
             d["report"] = self.report
         if self.corrections:
             d["corrections"] = self.corrections
+        if self.python:
+            d["python"] = self.python
         return d
 
     @staticmethod
     def from_dict(d):
         return Bench(d["name"], d.get("instruments", {}),
-                     [Variable.from_dict("Bench", v) for v in d.get("variables", [])],
-                     d.get("report", ""), dict(d.get("corrections") or {}))
+                     [Variable.from_dict("BenchVars", v) for v in d.get("variables", [])],
+                     d.get("report", ""), dict(d.get("corrections") or {}), d.get("python") or {})
 
 
 @dataclass
@@ -468,12 +478,12 @@ def analyze_blocks(steps) -> BlockInfo:
             else:
                 errors[i] = "End without open block"
             depth.append(len(stack))
-        elif t == "Break":
+        elif t == "Exit Loop":
             loops = [j for j in stack if steps[j].type in LOOPS]
             if loops:
                 brk[i] = loops[-1]
             else:
-                errors[i] = "Break outside a loop"
+                errors[i] = "Exit Loop outside a loop"
             depth.append(len(stack))
         else:
             depth.append(len(stack))
@@ -513,7 +523,7 @@ def read_list(path):
 
 
 FUNCS = {
-    "uut_status": lambda: "Passed",   # replaced at run time: Passed | Failed | Error | Terminated
+    "uut_outcome": lambda: "Passed",   # replaced at run time: Passed | Failed | Error | Terminated
     "abs": abs, "min": min, "max": max, "round": round, "len": len,
     "int": int, "float": float, "str": str, "bool": bool, "sum": sum,
     "range": lambda *a: list(range(*a)), "list": list,
@@ -543,7 +553,7 @@ def scope_names(ws: Workspace, seq: Sequence):
         "Params": {v.name: v for v in seq.params},
         "Locals": {v.name: v for v in seq.locals},
         "FileVars": {v.name: v for v in (f.globals if f else [])},
-        "Bench": {v.name: v for v in ws.bench.variables},
+        "BenchVars": {v.name: v for v in ws.bench.variables},
     }
 
 
@@ -556,7 +566,7 @@ def expr_source(text):
 def expr_names(text):
     """Scope.name references in an expression, in order of appearance."""
     out = []
-    for m in re.finditer(r"\b(Params|Locals|FileVars|Bench|TC)\.(\w+)", text or ""):
+    for m in re.finditer(r"\b(Params|Locals|FileVars|BenchVars|TC)\.(\w+)", text or ""):
         if m.group(0) not in out:
             out.append(m.group(0))
     return out
@@ -677,21 +687,21 @@ def expr_candidates(names):
 # code -> (label, group, fields it uses).
 COMPARISONS = {
     "LOG": ("none: record only", "None", ("unit",)),
-    "GELE": ("low ≤ x ≤ high", "Numeric", ("unit", "low", "high")),
-    "GTLT": ("low < x < high", "Numeric", ("unit", "low", "high")),
-    "GELT": ("low ≤ x < high", "Numeric", ("unit", "low", "high")),
-    "GTLE": ("low < x ≤ high", "Numeric", ("unit", "low", "high")),
-    "GE": ("x ≥ low", "Numeric", ("unit", "low")),
-    "GT": ("x > low", "Numeric", ("unit", "low")),
-    "LE": ("x ≤ high", "Numeric", ("unit", "high")),
-    "LT": ("x < high", "Numeric", ("unit", "high")),
-    "EQ": ("x = nominal ± tolerance", "Numeric", ("unit", "nominal", "tol")),
-    "NE": ("x ≠ nominal ± tolerance", "Numeric", ("unit", "nominal", "tol")),
-    "EQUALS": ("x equals expected", "Text", ("expected", "ignore_case")),
-    "CONTAINS": ("x contains expected", "Text", ("expected", "ignore_case")),
-    "STARTS": ("x starts with expected", "Text", ("expected", "ignore_case")),
-    "ENDS": ("x ends with expected", "Text", ("expected", "ignore_case")),
-    "REGEX": ("x matches the regex", "Text", ("expected", "ignore_case")),
+    "GELE": ("low ≤ x ≤ high", "Number", ("unit", "low", "high")),
+    "GTLT": ("low < x < high", "Number", ("unit", "low", "high")),
+    "GELT": ("low ≤ x < high", "Number", ("unit", "low", "high")),
+    "GTLE": ("low < x ≤ high", "Number", ("unit", "low", "high")),
+    "GE": ("x ≥ low", "Number", ("unit", "low")),
+    "GT": ("x > low", "Number", ("unit", "low")),
+    "LE": ("x ≤ high", "Number", ("unit", "high")),
+    "LT": ("x < high", "Number", ("unit", "high")),
+    "EQ": ("x = nominal ± tolerance", "Number", ("unit", "nominal", "tol")),
+    "NE": ("x ≠ nominal ± tolerance", "Number", ("unit", "nominal", "tol")),
+    "EQUALS": ("x equals expected", "String", ("expected", "ignore_case")),
+    "CONTAINS": ("x contains expected", "String", ("expected", "ignore_case")),
+    "STARTS": ("x starts with expected", "String", ("expected", "ignore_case")),
+    "ENDS": ("x ends with expected", "String", ("expected", "ignore_case")),
+    "REGEX": ("x matches the regex", "String", ("expected", "ignore_case")),
     "TRUE": ("x is true", "Boolean", ()),
     "FALSE": ("x is false", "Boolean", ()),
 }
@@ -768,7 +778,7 @@ def check_text(comp, x="x", low="", high="", nominal="", tol="", expected="", ig
         return ""
     if group == "Boolean":
         return f"{x} is {'true' if comp == 'TRUE' else 'false'}"
-    if group == "Text":
+    if group == "String":
         q = f"'{expected}'" if values else expected      # values: quoted as is (no escaping)
         return f"{x} {_TEXT_VERB[comp]} {q}" + (" (any case)" if ignore_case else "")
     if comp in ("EQ", "NE"):
@@ -808,19 +818,19 @@ class Issue:
 def step_field_error(ws, f, seq, step, key, kind, names):
     v = step.props.get(key, "")
     if not field_used(step, key):
-        return None                          # hidden by the source mode / comparison
+        return None                          # hidden by the source mode / check
     if kind == "expr_opt" and key in required_limits(step):
         err = validate_expr(v, names)
-        return f"required by the comparison ({step.props.get('comp')})" if not v.strip() else err
+        return f"required by the check {COMPARISONS[step.props.get('comp')][0]}" if not v.strip() else err
     if kind == "comp":
-        return None if v in COMPARISONS else f"unknown comparison '{v}'"
+        return None if v in COMPARISONS else f"unknown check '{v}'"
     if kind == "corr":
         if (v or "none") == "none":
             return None
         if v not in ws.bench.corrections:
             return f"'{v}' is not a correction of the bench"
-        if step.type == "Test" and check_group(step.props.get("comp", "GELE")) in ("Text", "Boolean"):
-            return "a correction needs a numeric value (numeric check or Log)"
+        if step.type == "Test" and check_group(step.props.get("comp", "GELE")) in ("String", "Boolean"):
+            return "a correction needs a numeric value (a Number check, or none)"
         return None
     if kind == "corr_at":
         formula = correction_formula(ws, step)
@@ -845,8 +855,8 @@ def step_field_error(ws, f, seq, step, key, kind, names):
             return "empty command line"
         return validate_fmt(v, names)
     if kind == "module":
-        from . import pymod
-        return pymod.error(v)
+        from . import pyhost, pymod
+        return pymod.error(v) or pyhost.declaration_error(ws.bench.python)
     if kind == "function":
         from . import pymod
         mod = step.props.get("module", "")
@@ -949,11 +959,14 @@ def validate_workspace(ws: Workspace):
                     if spec is None:
                         issues.append(Issue(f.name, seq.name, g, s.id, "", f"unknown step type '{s.type}'"))
                         continue
-                    if spec.get("uut_flow_only") and f.kind != "flow":
-                        issues.append(Issue(f.name, seq.name, g, s.id, "", f"{s.type} is allowed only in the UUT flow"))
+                    if spec.get("flow_only") and f.kind != "flow":
+                        issues.append(Issue(f.name, seq.name, g, s.id, "", f"{s.type} is allowed only in the flow"))
                     err = validate_expr(s.props.get("precondition", ""), names, allow_empty=True)
                     if err:
                         issues.append(Issue(f.name, seq.name, g, s.id, "precondition", f"Precondition: {err}"))
+                    err = validate_expr(s.bp_cond, names, allow_empty=True)
+                    if err:
+                        issues.append(Issue(f.name, seq.name, g, s.id, "bp_cond", f"Breakpoint condition: {err}"))
                     if s.type in LOOPABLE and s.props.get("loop", "None") != "None":
                         err = validate_expr(s.props.get("loop_count", ""), names)
                         if err:
@@ -968,7 +981,7 @@ def validate_workspace(ws: Workspace):
         if err:
             issues.append(Issue("bench", "corrections", "", "", "", f"correction {name}: {err}"))
     if ws.flow.entry and not ws.flow.seq(ws.flow.entry):
-        issues.append(Issue(ws.flow.name, ws.flow.entry, "", "", "", "UUT flow entry point missing"))
+        issues.append(Issue(ws.flow.name, ws.flow.entry, "", "", "", "flow entry point missing"))
     return issues
 
 
@@ -1069,7 +1082,7 @@ def _summary(step: Step, decl=None) -> str:
         outs = ", ".join(f"{v} ← {k}" for k, v in (p.get("outputs") or {}).items() if v)
         return f"{p['module']}.{p['function']}({args})" + (f"  ⇒  {outs}" if outs else "")
     if t == "For":
-        return f"{p['var']} = {p['start']} … {p['stop']}  step {p['step']}"
+        return f"{p['var']} = {p['start']} … {p['stop']}  increment {p['step']}"
     if t == "ForEach":
         return f"{p['var']}  in  {p['items']}"
     if t in ("While", "If"):

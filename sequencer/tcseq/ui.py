@@ -2,9 +2,9 @@
 
 Layout hierarchy:
   primary   – sequence tree (center) + properties (right)
-  debug     – call stack + variables (bottom left), always visible
-  secondary – Output / Results / Bench in tabs (bottom right),
-              Sequences / Steps-to-insert in tabs (left)
+  variables – Variables with their breaks (bottom left), always visible
+  secondary – Output / Results / Instruments in tabs (bottom right),
+              Sequences / Steps-to-insert in tabs (left); during a run Call stack / Sequences
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import pymod
-from .demo import make_workspace
 from .engine import Engine
 from .tc import TCSEQ_ROOT, TcError, TcLink
 from .worker import Worker
@@ -42,7 +41,7 @@ from .model import (BLOCK_START, HOOKS, GROUPS, SCOPES, STEP_TYPES, VAR_TYPES,
                     python_inputs, start_value, COMPARISONS, SOURCE_FIELDS, check_group, field_used, required_limits,
                     LOOPABLE, LOOP_MODES, ON_ERROR, RUN_MODES, run_modes_for, called_params, rename_variable, scope_names, signature, step_field_error, summary,
                     validate_expr, validate_target, validate_workspace)
-from . import corr, db, gui_prefs, state
+from . import corr, db, files, gui_prefs, state
 from .theme import T, apply_theme
 
 AUTO = os.environ.get("TCSEQ_AUTO") == "1"
@@ -66,7 +65,7 @@ STATUS_STYLE = {   # status -> (theme color key, bold)
 GLYPH = {"Take": "🔒", "Init": "⚙", "Release": "🔓", "Command": "▷", "Write": "⇥", "Read": "⇤", "Raw": "⌁", "Test": "◉",
          "Assign": "≔",
          "Python": "ƒ", "For": "↻", "ForEach": "↻", "While": "⟳", "If": "◇", "Else": "◇",
-         "End": "▪", "Break": "⤓", "Sub Sequence": "↳", "Hook": "↳", "Wait": "⧗",
+         "End": "▪", "Exit Loop": "⤓", "Sub Sequence": "↳", "Hook": "↳", "Wait": "⧗",
          "Message": "✉", "Log": "✎", "Tag": "#", "Comment": "//", "DB Open": "⛁", "DB Close": "⛁"}
 TYPE_HELP = {      # shown as tooltips (catalog, Properties title)
     "Take": "Take the bench (BTAKE): this TCSeq becomes the controller of every instrument;\n"
@@ -93,20 +92,20 @@ TYPE_HELP = {      # shown as tooltips (catalog, Properties title)
     "While": "Repeat while the condition is true.",
     "If": "Run the block if the condition is true. Insert Else for the alternative branch.",
     "Else": "Alternative branch of the If.", "End": "Closes the block.",
-    "Break": "Exit the innermost loop.",
+    "Exit Loop": "Leave the innermost loop.",
     "Sub Sequence": "Call another sequence of the same file, passing its declared parameters.",
-    "Hook": "UUT flow: call the hook of the test sequence file if it overrides it,\n"
-                       "otherwise the UUT flow default.",
+    "Hook": "Flow: call the hook of the test sequence file if it overrides it,\n"
+                       "otherwise the flow default.",
     "Wait": "Wait a number of seconds.",
     "Message": "Show a message to the operator, optionally asking for a value. Cancel stops the run.",
     "Log": "Write a line to the Output panel. {expression} is replaced by its value.",
     "Tag": "Record a piece of information about the run in the database (table tag):\n"
            "operator, notes typed by hand, ambient temperature, firmware versions…\n"
-           "The report script of the station reads it at the end of the run.",
+           "The report script of the bench reads it at the end of the run.",
     "Comment": "A note in the sequence: it does nothing when the sequence runs.\n"
                "The step name is the comment; Details is shown in the Summary column.",
-    "DB Open": "UUT flow: open the run record in the DB.",
-    "DB Close": "UUT flow: close the run record (put it in Cleanup).",
+    "DB Open": "Flow: open the run record in the DB.",
+    "DB Close": "Flow: close the run record (put it in Cleanup).",
 }
 FIELD_TIPS = {     # tooltips of the Properties labels (by field key)
     "instrument": "Instrument of the bench",
@@ -122,7 +121,7 @@ FIELD_TIPS = {     # tooltips of the Properties labels (by field key)
     "result": "Measurement name (recorded in the DB) and unit",
     "mode": "Resource: read a driver resource · Raw: send a raw query · Expression: computed value",
     "low": "Limits; in a range an empty limit is open. Without limits the measurement is Recorded.",
-    "comp": "What is checked: nothing (record only), numeric limits (GELE, GT, EQ, …),\n"
+    "comp": "What is checked: nothing (record only), numeric limits, nominal ± tolerance,\n"
             "a text, or a boolean. A list is checked value by value.",
     "nominal": "Nominal value ± tolerance (absolute; empty tolerance = exactly equal)",
     "expected": "Expected text (expression, e.g. \"FAKE\" or FileVars.model). Regex: searched in the text, ^…$ = whole text",
@@ -133,13 +132,15 @@ FIELD_TIPS = {     # tooltips of the Properties labels (by field key)
     "items": "Expression giving a list",
     "start": "First value", "stop": "Last value (included)", "step": "Increment",
     "seconds": "Seconds to wait (expression)",
+    "timeout": "Longest time of the function, in seconds (expression). Empty: the timeout_s of the\n"
+               "bench (bench.json). When it is over the Python process is ended: step Error",
     "text": "Text; {expression} is replaced by its value",
     "buttons": "Buttons offered to the operator",
     "default": "Value proposed in the input field (expression)",
     "serial": "UUT serial number (expression)",
     "status": "Outcome written in the run record (expression)",
     "sequence": "Sequence to call",
-    "hook": "Hook to call: the test sequence file's override if present, otherwise the UUT flow default",
+    "hook": "Hook to call: the test sequence file's override if present, otherwise the flow default",
     "module": "User module: a .py file in the modules folder",
     "details": "Longer note, shown in the Summary column",
     "function": "Function of the module",
@@ -147,12 +148,13 @@ FIELD_TIPS = {     # tooltips of the Properties labels (by field key)
 STEP_CATALOG = [
     ("Instruments", ["Write", "Read", "Raw", "Test"]),
     ("Bench session", ["Take", "Init", "Command", "Release"]),
-    ("Flow", ["For", "ForEach", "While", "If", "Else", "Break"]),
+    ("Loops and If", ["For", "ForEach", "While", "If", "Else", "Exit Loop"]),
     ("Data", ["Assign", "Python"]),
     ("Calls", ["Sub Sequence"]),
     ("Misc", ["Message", "Log", "Tag", "Wait", "Comment"]),
-    ("UUT flow", ["Hook", "DB Open", "DB Close"]),
+    ("Flow", ["Hook", "DB Open", "DB Close"]),
 ]
+FILE_KEYS = ("client", "flow", "bench")     # the files of the workspace, attributes of Workspace
 SPEEDS = [800, 500, 300, 180, 100, 50, 20, 5, 0]
 
 
@@ -350,6 +352,11 @@ class ComboDelegate(QStyledItemDelegate):
         model.setData(index, editor.currentText())
 
 
+def bp_text(s):
+    """The breakpoint of a step in words: always, or its condition."""
+    return f"if {s.bp_cond.strip()}" if s.bp_cond.strip() else "always"
+
+
 class GutterDelegate(QStyledItemDelegate):
     """Debugger-style gutter: red breakpoint dot, yellow current-step arrow."""
 
@@ -376,6 +383,9 @@ class GutterDelegate(QStyledItemDelegate):
             painter.setPen(QPen(dot.darker(140), 1))
             painter.setBrush(dot)
             painter.drawEllipse(QPointF(cx, cy), 6.5, 6.5)
+            if bp == 2 and not cur:          # a condition: a white bar
+                painter.setPen(QPen(QColor("white"), 2))
+                painter.drawLine(QPointF(cx - 3, cy), QPointF(cx + 3, cy))
         elif inner and not self.view.isExpanded(index.sibling(index.row(), 0)):
             painter.setPen(QPen(dot, 2))
             painter.setBrush(Qt.NoBrush)
@@ -704,10 +714,13 @@ class EditorWindow(QMainWindow):
             p.setPen(QColor(T["border"]))
             p.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
-    def __init__(self, theme="dark"):
+    def __init__(self, theme, ws, paths):
+        """ws: the files to edit; paths: where they are written ({"client", "flow", "bench"}; the
+        client path is None for a file never saved). See files.py and main()."""
         super().__init__()
         self.theme = theme
-        self.ws = make_workspace()
+        self.ws = ws
+        self.paths = dict(paths)
         self._state_applied = state.load(self.ws)
         self.reports = []               # report scripts still running: (process, run, output, script)
         self.link = TcLink(os.path.abspath(os.environ.get("TCSEQ_LOGS") or os.path.join(TCSEQ_ROOT, "logs")))
@@ -741,7 +754,11 @@ class EditorWindow(QMainWindow):
         self._hl = []
         self._results_shown = 0
         self._first_field = None
-        self.save_dir = None
+        # per file ("client", "flow", "bench"): the content at the last open / save, and the text
+        # then on disk, to see a file changed by somebody else
+        self._saved = {k: self._file_json(k) for k in FILE_KEYS}
+        self._on_disk = {k: files.read_text(p) for k, p in self.paths.items() if p}
+        self.modified = []                  # the files with unsaved changes (refresh_marks)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -791,9 +808,16 @@ class EditorWindow(QMainWindow):
         else:
             self.setMenuWidget(self.titlebar)
         m = mb.addMenu("File")
-        self.a_open = self._act("Open…", self.open_files, "Ctrl+O")
-        self.a_save = self._act("Save…", self.save_files, "Ctrl+S")
-        m.addActions([self.a_open, self.a_save])
+        self.a_new = self._act("New test sequence file", self.new_file, "Ctrl+N")
+        self.a_open = self._act("Open…", self.open_files, "Ctrl+O",
+                                "Open a test sequence file (.tcseq); the bench and the flow stay")
+        self.a_save = self._act("Save", self.save_file, "Ctrl+S",
+                                "Save the file of the sequence on screen")
+        self.a_save_as = self._act("Save as…", self.save_as, "Ctrl+Shift+S",
+                                   "Save the test sequence file with another name")
+        self.a_save_all = self._act("Save all", self.save_all, "Ctrl+Alt+S",
+                                    "Save every modified file (marked with *), the bench included")
+        m.addActions([self.a_new, self.a_open, self.a_save, self.a_save_as, self.a_save_all])
         m.addSeparator()
         m.addAction(self._act("Exit", self.close, "Ctrl+Q"))
 
@@ -805,13 +829,14 @@ class EditorWindow(QMainWindow):
         self.a_insert = self._act("Insert step…", self.focus_step_catalog, "Ctrl+I")
         m.addAction(self.a_insert)
         self.edit_actions = [
+            self._act("Cut", self.cut_steps, "Ctrl+X"),
             self._act("Copy", self.copy_steps, "Ctrl+C"),
             self._act("Paste", self.paste_steps, "Ctrl+V"),
             self._act("Duplicate", self.duplicate_steps, "Ctrl+D"),
             self._act("Delete", self.delete_steps, "Delete"),
             self._act("Move up", lambda: self.move_steps(-1), "Alt+Up"),
             self._act("Move down", lambda: self.move_steps(1), "Alt+Down"),
-            self._act("Skip / Normal", self.toggle_skip, "Ctrl+E"),
+            self._act("Skip on/off", self.toggle_skip, "Ctrl+E"),
             self._act("Rename", self.rename_current, "F2"),
         ]
         for a in self.edit_actions:
@@ -821,26 +846,31 @@ class EditorWindow(QMainWindow):
         self.a_validate = self._act("Validate", self.show_issues, "Ctrl+B")
         m.addAction(self.a_validate)
 
-        m = mb.addMenu("Execute")
-        self.a_run_flow = self._act("▶  Run with UUT flow", lambda: self.start_run("flow"), "F5",
-                                  "Runs the UUT flow entry point (one UUT)")
+        m = mb.addMenu("Run")
+        self.a_run_flow = self._act("▶  Run with flow", lambda: self.start_run("flow"), "F5",
+                                  "Runs the flow entry point (one UUT)")
         self.a_run_seq = self._act("▷  Run sequence", lambda: self.start_run("seq"), "Ctrl+F5",
-                                   "Runs the displayed sequence, without UUT flow")
-        self.a_run_sel = self._act("Run selected steps", lambda: self.start_run("sel"), "Ctrl+R")
-        self.a_pause = self._act("⏸  Pause / resume", self.toggle_pause, "F6", "Pause / resume")
+                                   "Runs the displayed sequence, without flow")
+        self.a_run_sel = self._act("Run selected steps", self.run_selected, "Ctrl+R",
+                                   "Run selected steps. In pause: they run in the context of the run,\n"
+                                   "then the run is paused again where it was (recorded, not counted)")
+        self.a_pause = self._act("⏸  Pause", self.toggle_pause, "F6", "Pause / resume")
         self.a_over = self._act("⤼  Step over", self.step_over, "F10",
-                                "Step over: to the next row of this sequence (a call runs whole)")
+                                "Step over: to the next step of this sequence (a call runs whole)")
         self.a_into = self._act("⤵  Step into", self.step_into, "F11",
-                                "Step into: to the next row that runs, also inside a call")
+                                "Step into: to the next step that runs, also inside a call")
         self.a_out = self._act("⤴  Step out", self.step_out, "Shift+F11",
                                "Step out: the rest of this sequence, then back to the caller")
+        self.a_next = self._act("↷  Next step here", self.set_next_here, "Ctrl+Shift+F10",
+                                "In pause: the run goes on from the selected step, nothing runs\n"
+                                "(same sequence and block)")
         self.a_stop = self._act("⏹  Stop", self.stop_run, "Shift+F5",
                                 "Stop: runs the Cleanup groups. Press again: abort without cleanup")
         self.a_bp = self._act("Breakpoint on/off", self.toggle_breakpoints, "F9")
         self.a_bp_clear = self._act("Clear all breakpoints", self.clear_breakpoints)
         m.addActions([self.a_run_flow, self.a_run_seq, self.a_run_sel])
         m.addSeparator()
-        m.addActions([self.a_pause, self.a_over, self.a_into, self.a_out, self.a_stop])
+        m.addActions([self.a_pause, self.a_over, self.a_into, self.a_out, self.a_next, self.a_stop])
         m.addSeparator()
         m.addActions([self.a_bp, self.a_bp_clear])
 
@@ -874,17 +904,17 @@ class EditorWindow(QMainWindow):
             grp.addAction(a)
             m.addAction(a)
 
-        tb = QToolBar("Execution")
+        tb = QToolBar("Run")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(tb)
-        self.a_run_flow.setText("▶ Run")
-        self.a_run_seq.setText("▷ Sequence")
-        self.a_pause.setText("⏸ Pause")
-        self.a_over.setText("⤼ Step over")
-        self.a_into.setText("⤵ Step into")
-        self.a_out.setText("⤴ Step out")
-        self.a_stop.setText("⏹ Stop")
+        self.a_run_flow.setIconText("▶ Run")
+        self.a_run_seq.setIconText("▷ Sequence")
+        self.a_pause.setIconText("⏸ Pause")
+        self.a_over.setIconText("⤼ Step over")
+        self.a_into.setIconText("⤵ Step into")
+        self.a_out.setIconText("⤴ Step out")
+        self.a_stop.setIconText("⏹ Stop")
         tb.addActions([self.a_run_flow, self.a_run_seq])
         tb.addSeparator()
         tb.addActions([self.a_pause, self.a_over, self.a_into, self.a_out, self.a_stop])
@@ -914,6 +944,7 @@ class EditorWindow(QMainWindow):
             lambda pos: self.build_seq_menu(self.seq_tree.itemAt(pos)).exec(
                 self.seq_tree.viewport().mapToGlobal(pos)))
         lv.addWidget(self.seq_tree)
+        self.seq_tab = w
         self.left_tabs.addTab(w, "Sequences")
 
         w = QWidget()
@@ -937,6 +968,7 @@ class EditorWindow(QMainWindow):
         self.b_insert = QPushButton("Insert after the selected step")
         self.b_insert.clicked.connect(lambda: self.insert_from_catalog(self.catalog.currentItem()))
         lv.addWidget(self.b_insert)
+        self.steps_tab = w
         self.left_tabs.addTab(w, "Steps")
 
         # ---- center: sequence tree
@@ -972,7 +1004,7 @@ class EditorWindow(QMainWindow):
                                                    "(blank = Normal). Right-click › Run mode")
         self.steps.headerItem().setTextAlignment(C_TIME, Qt.AlignRight | Qt.AlignVCenter)
         self.steps.headerItem().setToolTip(C_TIME, "Execution time of the step (blocks and sub sequences: "
-                                                   "total). TC latency is simulated in the prototype.")
+                                                   "total)")
         self.steps.setTreePosition(C_NAME)
         self.steps.setIndentation(18)
         self.steps.setUniformRowHeights(True)
@@ -1014,17 +1046,22 @@ class EditorWindow(QMainWindow):
         top.setSizes([250, 1010, 420])
         top.setStretchFactor(1, 1)
 
-        # ---- bottom left: debug (call stack + variables)
-        debug = QSplitter(Qt.Horizontal)
+        # ---- left, during a run: the call stack in place of the Steps tab (see _run_tabs)
         w = QWidget()
         bv = QVBoxLayout(w)
         bv.setContentsMargins(4, 4, 4, 4)
-        bv.addWidget(panel_title("Call stack"))
         self.stack_list = QListWidget()
         self.stack_list.itemSelectionChanged.connect(self.on_stack_selected)
+        self.stack_list.setToolTip("Click: show that sequence, its variables and where it is")
         bv.addWidget(self.stack_list)
-        debug.addWidget(w)
+        self.stack_tab = w
+        self.left_tabs.insertTab(0, w, "Call stack")
+        self.left_tabs.setTabVisible(0, False)
+        self.watch_hit = ""                 # a break on End / Else: the stop is on the next row
+        self.var_breaks = {}                # var key -> {"on": bool, "when": text} (see _var_key)
+        self._vars_shown = {}               # var key -> value text when the run left the last pause
 
+        # ---- bottom left: variables
         w = QWidget()
         bv = QVBoxLayout(w)
         bv.setContentsMargins(4, 4, 4, 4)
@@ -1033,15 +1070,26 @@ class EditorWindow(QMainWindow):
         hr.addWidget(self.vars_title)
         hr.addStretch()
         bv.addLayout(hr)
-        self.vars = QTableWidget(0, 7)
-        self.vars.setHorizontalHeaderLabels(["Scope", "Name", "Type", "Dir", "Value", "Last run", "Keep"])
+        self.vars = QTableWidget(0, 9)
+        self.vars.setHorizontalHeaderLabels(["Scope", "Name", "Type", "Dir", "Value", "Last run", "Keep",
+                                             "Break", "When"])
+        self.vars.horizontalHeaderItem(4).setToolTip("During a run: red when changed since the run left the last pause")
+        self.vars.horizontalHeaderItem(7).setToolTip(
+            "Stop the run after the step that changed the variable (When empty), or when When\n"
+            "becomes true. Checked after every step, also inside calls; not by the steps run with\n"
+            "Ctrl+R, not by a value typed in a pause. Saved with the view choices (state/gui.json).")
+        self.vars.horizontalHeaderItem(8).setToolTip(
+            "Empty: break when the value changes · a comparison: break when it becomes true,\n"
+            "e.g.  > 30   == 0   != Locals.last   <= BenchVars.limit")
         self.vars.horizontalHeaderItem(5).setToolTip(
             "Value at the end of the last execution of this sequence (Locals and Params only "
             "exist while the sequence runs)")
         self.vars.horizontalHeaderItem(6).setToolTip(
-            "Keep between runs (FileVars and Bench): the next run starts from the value at the end\n"
-            "of the last one. Saved automatically in the station state file, not in the sequence files.")
+            "Keep between runs (FileVars and BenchVars): the next run starts from the value at the end\n"
+            "of the last one. Saved automatically in state/kept_values.json, not in the sequence files.")
         self.vars.setColumnWidth(6, 44)
+        self.vars.setColumnWidth(7, 48)
+        self.vars.setColumnWidth(8, 110)
         self.vars.verticalHeader().setVisible(False)
         self.vars.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
         self.vars.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
@@ -1058,8 +1106,7 @@ class EditorWindow(QMainWindow):
         self.vars.setToolTip("Right-click: new variable, rename, type, delete…")
         self.vars.installEventFilter(self)
         bv.addWidget(self.vars)
-        debug.addWidget(w)
-        debug.setSizes([260, 560])
+        vars_w = w
 
         # ---- bottom right: secondary tabs
         self.side_tabs = QTabWidget()
@@ -1099,7 +1146,7 @@ class EditorWindow(QMainWindow):
         bv.setContentsMargins(4, 4, 4, 4)
         self.messages = QTableWidget(0, 7)
         self.messages.setHorizontalHeaderLabels(["Run", "Time", "Level", "Run mode", "Step", "Context", "Text"])
-        self.messages.setToolTip("Log steps, step errors, operator decisions, steps not executed "
+        self.messages.setToolTip("Log steps, step errors, interactive actions, steps not executed "
                                  "(run mode). Also written to the results database.")
         self.messages.verticalHeader().setVisible(False)
         self.messages.verticalHeader().setDefaultSectionSize(21)
@@ -1107,7 +1154,7 @@ class EditorWindow(QMainWindow):
         self.messages.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.messages.horizontalHeader().setStretchLastSection(True)
         bv.addWidget(self.messages)
-        self.side_tabs.addTab(w, "Messages")
+        self.side_tabs.addTab(w, "Log")
 
         w = QWidget()
         bv = QVBoxLayout(w)
@@ -1120,9 +1167,6 @@ class EditorWindow(QMainWindow):
         self.bench_tree.customContextMenuRequested.connect(self.bench_menu)
         self.bench_tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         bv.addWidget(self.bench_tree)
-        self.bench_hint = QLabel(f"{self.ws.bench.name} (simulated). Right-click an instrument to "
-                                 "simulate FAULT / GUARD_FAULT.")
-        bv.addWidget(self.bench_hint)
         self.side_tabs.addTab(w, "Instruments")
 
         w = QWidget()
@@ -1156,7 +1200,7 @@ class EditorWindow(QMainWindow):
         self._trace_shown = 0
 
         bottom = QSplitter(Qt.Horizontal)
-        bottom.addWidget(debug)
+        bottom.addWidget(vars_w)
         bottom.addWidget(self.side_tabs)
         bottom.setSizes([830, 850])
 
@@ -1166,7 +1210,7 @@ class EditorWindow(QMainWindow):
         main.setSizes([690, 270])
         main.setStretchFactor(0, 1)
         self.setCentralWidget(main)
-        self.splitters = {"main": main, "top": top, "bottom": bottom, "debug": debug}
+        self.splitters = {"main": main, "top": top, "bottom": bottom}
 
         self.st_mode = QLabel()
         self.st_info = QLabel()
@@ -1257,7 +1301,7 @@ class EditorWindow(QMainWindow):
     def restore(self, j):
         sel = [s.id for _, _, s in self.selected_steps()]
         self.ws = Workspace.from_json(j)
-        state.load(self.ws)                 # kept values live in the station state, not in the json
+        state.load(self.ws)                 # kept values live in state/kept_values.json, not in the files
         self.engine.ws = self.ws
         if self.cur_seq is None:
             self.cur = ("client", self.ws.client.sequences[0].name)
@@ -1285,12 +1329,49 @@ class EditorWindow(QMainWindow):
         self.refresh_props()
         self.update_stack()
 
+    def _mark(self, key):
+        """The sign of the unsaved changes, next to the name of the file."""
+        return " *" if key in self.modified else ""
+
+    def _tree_title(self, kind):
+        return (("Flow · " if kind == "flow" else "Test sequence file · ")
+                + self.file_by_kind(kind).name + self._mark(kind))
+
+    def _show_title(self):
+        seq, name = self.cur_seq, self.cur_file.name + self._mark(self.cur[0])
+        self.titlebar.set_title(f"{name} › {seq.name}")
+        self.seq_header.setText(
+            f"<span style='font-size:15px'><b>{esc(name)} › {esc(seq.name)}</b></span>"
+            f"&nbsp;&nbsp;<span style='color:{T['dim']}'>{esc(seq.description)}</span>"
+            + (f"<br><span style='font-family:Consolas;color:{T['cat']['call']}'>{esc(signature(seq))}</span>"
+               if seq.params else ""))
+        self.a_save_as.setEnabled(self.editable() and self.cur[0] == "client")
+
+    def refresh_marks(self):
+        """Which files have unsaved changes, and the * wherever their name is shown."""
+        self.modified = [k for k in FILE_KEYS if self._file_json(k) != self._saved[k]]
+        building, self._building = self._building, True
+        for i in range(self.seq_tree.topLevelItemCount()):
+            top = self.seq_tree.topLevelItem(i)
+            top.setText(0, self._tree_title(top.data(0, STEP_ROLE)[1]))
+        for r, (sc, v) in enumerate(getattr(self, "var_rows", [])):
+            if sc is None and self.vars.item(r, 0) is not None:
+                self.vars.item(r, 0).setText(self._var_header_text(v))
+        self._building = building
+        if self.cur_seq is not None:
+            self._show_title()
+        self.a_save_all.setEnabled(self.editable() and bool(self.modified))
+        info = self.engine.run_info
+        self.st_info.setText(f"UUT {info['serial']} · run #{info['id']}" if info and not self.editable() else
+                             f"{self.ws.client.name}{self._mark('client')} · flow {self.ws.flow.name}"
+                             f"{self._mark('flow')} · bench {self.ws.bench.name}{self._mark('bench')}")
+
     def refresh_seq_tree(self):
         self._building = True
         self.seq_tree.clear()
         for f in self.ws.files():
             kind = self.kind_of(f)
-            top = QTreeWidgetItem([("UUT flow · " if kind == "flow" else "Test sequence · ") + f.name])
+            top = QTreeWidgetItem([self._tree_title(kind)])
             fnt = top.font(0)
             fnt.setBold(True)
             top.setFont(0, fnt)
@@ -1327,13 +1408,7 @@ class EditorWindow(QMainWindow):
         self.steps.clear()
         self.item_by_id = {}
         self._hl = []
-        f = self.cur_file
-        self.titlebar.set_title(f"{f.name} › {seq.name}")
-        self.seq_header.setText(
-            f"<span style='font-size:15px'><b>{esc(f.name)} › {esc(seq.name)}</b></span>"
-            f"&nbsp;&nbsp;<span style='color:{T['dim']}'>{esc(seq.description)}</span>"
-            + (f"<br><span style='font-family:Consolas;color:{T['cat']['call']}'>{esc(signature(seq))}</span>"
-               if seq.params else ""))
+        self._show_title()
         bold = QFont()
         bold.setBold(True)
         mono = QFont("Consolas", 9)
@@ -1409,6 +1484,7 @@ class EditorWindow(QMainWindow):
         self._building = False
         self._mark_issues()
         if self.mode != "idle":
+            self.refresh_marks()
             self.update_highlight()
 
     def _make_step_item(self, parent, g, i, s, mono):
@@ -1422,7 +1498,6 @@ class EditorWindow(QMainWindow):
         it.setFont(C_SUM, mono)
         it.setFont(C_VAL, mono)
         it.setToolTip(C_SUM, self.step_summary(s))
-        it.setToolTip(C_BP, "Click: breakpoint (F9)")
         self._paint_step_flags(it, s)
         self._set_result(it, self.engine.step_result.get(s.id))
         self._set_time(it, self.engine.step_time.get(s.id))
@@ -1469,7 +1544,9 @@ class EditorWindow(QMainWindow):
         return summary(s, called_params(self.ws, self.cur_file, s))
 
     def _paint_step_flags(self, it, s):
-        it.setData(C_BP, BP_ROLE, bool(s.breakpoint))
+        it.setData(C_BP, BP_ROLE, (2 if s.bp_cond.strip() else 1) if s.breakpoint else 0)
+        it.setToolTip(C_BP, f"Breakpoint: {bp_text(s)}\nClick: on/off (F9)" if s.breakpoint
+                      else "Click: breakpoint (F9)")
         mark, color = MODE_MARK.get(s.run_mode, ("", "dim"))
         off = s.run_mode != "Normal"              # the step will not be executed
         it.setText(C_MODE, mark)
@@ -1577,7 +1654,7 @@ class EditorWindow(QMainWindow):
                 it.setToolTip(C_NUM, "\n".join(e.message for e in errs))
         self._building = False
 
-    # ---- Diagnostics view (TC trace, console, speed slider, simulated faults)
+    # ---- Diagnostics view (TC trace, console)
     def set_diagnostics(self, on):
         on = bool(on)
         self.diagnostics = on
@@ -1592,7 +1669,7 @@ class EditorWindow(QMainWindow):
             a.setVisible(on)
 
     def set_speed(self, idx):
-        """Animation speed (Execute › Animation speed): index in SPEEDS, ms between steps."""
+        """Animation speed (Run › Animation speed): index in SPEEDS, ms between steps."""
         self.speed_idx = idx
         self.timer.setInterval(SPEEDS[idx])
         self._sync_speed_menu(idx)
@@ -1664,7 +1741,7 @@ class EditorWindow(QMainWindow):
 
     @staticmethod
     def _same_name_var(names, name):
-        for sc in ("Locals", "Params", "FileVars", "Bench"):
+        for sc in ("Locals", "Params", "FileVars", "BenchVars"):
             if name in names.get(sc, {}):
                 return f"{sc}.{name}"
         return ""
@@ -1957,9 +2034,9 @@ class EditorWindow(QMainWindow):
             for t in types:
                 it = QTreeWidgetItem([f"{GLYPH[t]}  {t}"])
                 it.setData(0, STEP_ROLE, t)
-                allowed = flow or not STEP_TYPES[t].get("uut_flow_only")
+                allowed = flow or not STEP_TYPES[t].get("flow_only")
                 it.setForeground(0, brush(T["cat"][STEP_TYPES[t]["cat"]] if allowed else "faint"))
-                it.setToolTip(0, TYPE_HELP.get(t, "") + ("" if allowed else "\n(UUT flow only)"))
+                it.setToolTip(0, TYPE_HELP.get(t, "") + ("" if allowed else "\n(flow only)"))
                 if not allowed:
                     it.setFlags(Qt.ItemIsEnabled)
                 top.addChild(it)
@@ -2004,7 +2081,7 @@ class EditorWindow(QMainWindow):
                     return
 
     def focus_step_catalog(self):
-        self.left_tabs.setCurrentIndex(1)
+        self.left_tabs.setCurrentWidget(self.steps_tab)
         self.cat_filter.setFocus()
         self.cat_filter.selectAll()
 
@@ -2017,6 +2094,9 @@ class EditorWindow(QMainWindow):
         return self.engine.inst_state.get(name, ("not on TC", ""))
 
     def refresh_bench(self):
+        """The instruments, collapsed; the ones the user expanded stay so when the list is rebuilt."""
+        tops = [self.bench_tree.topLevelItem(i) for i in range(self.bench_tree.topLevelItemCount())]
+        expanded = {it.text(0) for it in tops if it.isExpanded()}
         self.bench_tree.clear()
         bold = QFont()
         bold.setBold(True)
@@ -2028,7 +2108,7 @@ class EditorWindow(QMainWindow):
             for r in inst["resources"]:
                 it.addChild(QTreeWidgetItem([r, "", ""]))
             self.bench_tree.addTopLevelItem(it)
-            it.setExpanded(name in ("vsg", "pm1"))
+            it.setExpanded(name in expanded)
         self.update_bench_values()
 
     def update_bench_values(self):
@@ -2046,37 +2126,45 @@ class EditorWindow(QMainWindow):
 
     def bench_menu(self, pos):
         it = self.bench_tree.itemAt(pos)
-        if not it or it.parent() or self.mode == "running":
-            return
-        name = it.text(0)
-        m = QMenu(self)
-        free = not self.engine.holding
-        around = "  (takes and releases the bench)" if free else ""
-        m.addAction(f"Reconnect {name}{around}", lambda: self._bench_command(["IRECONNECT", name]))
-        m.addAction(f"Reset and initialize {name}{around}", lambda: self._bench_command(["IINIT", name]))
-        m.addSeparator()
-        m.addAction("Refresh the state (BINFO)", self.refresh_tc)
-        m.exec(self.bench_tree.viewport().mapToGlobal(pos))
+        if it and not it.parent():
+            self.build_bench_menu(it.text(0)).exec(self.bench_tree.viewport().mapToGlobal(pos))
 
-    def _bench_command(self, args):
-        """A command on one instrument from the bench panel. Only the controller commands the
-        instruments: with the bench free, TCSeq takes it for this command and releases it."""
+    def build_bench_menu(self, name):
+        """Right click on an instrument: Reconnect, the way out of FAULT. It reopens the connection
+        of that instrument and nothing else: a reset is another thing (the flow does it)."""
+        m = QMenu(self)
+        a = m.addAction(f"Reconnect {name}", lambda: self.reconnect(name))
+        a.setEnabled(self._inst_state(name)[0] == "FAULT" and self.mode in ("idle", "paused"))
+        return m
+
+    def reconnect(self, name):
+        """IRECONNECT. TestCore wants the bench taken: outside a run TCSeq takes it and keeps it
+        until the end of the next run, because BRELEASE resets every instrument."""
+        e = self.engine
+
         def job():
-            lines = [args] if self.engine.holding else [["BTAKE"], args, ["BRELEASE"]]
-            return [(" ".join(w), str(self.engine.console(" ".join(w)))) for w in lines]
+            lines = [f"IRECONNECT {name}"] if e.holding else ["BTAKE", f"IRECONNECT {name}"]
+            res = []
+            for line in lines:
+                res.append((line, str(e.console(line))))
+                if not e.holding:               # the bench is of another program
+                    break
+            return res, len(lines) == 2 and e.holding
 
         def done(res, err):
             if err is not None:
                 self._engine_crashed(err)
                 return
-            for line, out in res:
-                self.log(f"> {line}", "cmd")
-                level = "error" if out.startswith("-") else "info"
-                for l in out.splitlines() or [""]:
-                    self.log(l, level)
+            lines, taken = res
+            for line, out in lines:
+                if line != "BTAKE" or out.startswith("-"):
+                    self.log(f"{line}: {out}", "error" if out.startswith("-") else "info")
+            if taken:
+                self.log("The bench stays taken by TCSeq until the end of the next run "
+                         "(releasing it now would reset every instrument)", "info")
             self.refresh_tc()
             self.update_trace()
-        self.worker.submit(job, done, " ".join(args))
+        self.worker.submit(job, done, f"reconnect {name}")
 
     @staticmethod
     def _state_color(st):
@@ -2129,7 +2217,7 @@ class EditorWindow(QMainWindow):
             self.update_trace()
 
     def run_report(self):
-        """The report script of the station, in its own process, on the run just finished. The
+        """The report script of the bench, in its own process, on the run just finished. The
         GUI does not wait: idle_events picks up its end and writes its output in the log."""
         script = (self.ws.bench.report or "").strip()
         rec = self.engine.recorder
@@ -2171,7 +2259,11 @@ class EditorWindow(QMainWindow):
                 self.log(f"  {l}", "info" if ok else "error")
 
     def closeEvent(self, ev):
+        if not self._may_discard("Close"):
+            ev.ignore()
+            return
         gui_prefs.save(self.view_prefs())
+        self.engine.python.stop()           # a function in progress does not outlive the window
         self.worker.stop()
         self.link.close()
         super().closeEvent(ev)
@@ -2181,13 +2273,17 @@ class EditorWindow(QMainWindow):
         """The view choices of the user, saved in gui_prefs.PATH when the window closes."""
         h = self.steps.header()
         return {"theme": self.theme,
+                "last_file": self.paths["client"],
                 "speed": self.speed_idx,
                 "diagnostics": self.diagnostics,
                 "geometry": bytes(self.saveGeometry().toHex()).decode(),
                 "splitters": {k: sp.sizes() for k, sp in self.splitters.items()},
-                "tabs": {"left": self.left_tabs.currentIndex(), "bottom": self.side_tabs.currentIndex()},
+                "tabs": {"left": "steps" if self.left_tabs.currentWidget() is self.steps_tab else "sequences",
+                         "bottom": self.side_tabs.currentIndex()},
                 "step_columns": [h.sectionSize(c) for c in range(NCOL)],
                 "vars_collapsed": sorted(getattr(self, "_vars_collapsed", set())),
+                "var_breaks": [{"scope": k[0], "file": k[1], "seq": k[2], "name": k[3], **b}
+                               for k, b in self.var_breaks.items()],
                 "exec_open": self._exec_open}
 
     def apply_view_prefs(self, p):
@@ -2205,10 +2301,12 @@ class EditorWindow(QMainWindow):
                     and all(isinstance(x, int) and x >= 0 for x in sizes):
                 spl.setSizes(sizes)
         tabs = p.get("tabs") if isinstance(p.get("tabs"), dict) else {}
-        for k, tw in (("left", self.left_tabs), ("bottom", self.side_tabs)):
-            i = tabs.get(k)
-            if isinstance(i, int) and 0 <= i < tw.count() and tw.isTabVisible(i):
-                tw.setCurrentIndex(i)
+        left = {"sequences": self.seq_tab, "steps": self.steps_tab}.get(tabs.get("left"))
+        if left is not None:
+            self.left_tabs.setCurrentWidget(left)
+        i = tabs.get("bottom")
+        if isinstance(i, int) and 0 <= i < self.side_tabs.count() and self.side_tabs.isTabVisible(i):
+            self.side_tabs.setCurrentIndex(i)
         cols = p.get("step_columns")
         if isinstance(cols, list) and len(cols) == NCOL and all(isinstance(x, int) and x > 0 for x in cols):
             h = self.steps.header()
@@ -2227,6 +2325,16 @@ class EditorWindow(QMainWindow):
         if isinstance(p.get("exec_open"), bool):
             self._exec_open = p["exec_open"]
             self.refresh_props()
+        vb = p.get("var_breaks")
+        if isinstance(vb, list):
+            self.var_breaks = {}
+            for d in vb:
+                if isinstance(d, dict) and d.get("scope") in SCOPES and isinstance(d.get("name"), str) \
+                        and isinstance(d.get("on"), bool) and isinstance(d.get("when"), str) \
+                        and all(d.get(k) is None or isinstance(d.get(k), str) for k in ("file", "seq")):
+                    self.var_breaks[(d["scope"], d.get("file"), d.get("seq"), d["name"])] = \
+                        {"on": d["on"], "when": d["when"]}
+            self.refresh_vars()
 
     # ------------------------------------------------------------------ variables panel
     def _frame_for_view(self):
@@ -2237,13 +2345,20 @@ class EditorWindow(QMainWindow):
             return frames[self.view_frame]
         return frames[-1]
 
-    VAR_SECTIONS = (("seq", "Sequence"), ("file", "FileVars"), ("bench", "Bench"))
+    VAR_SECTIONS = (("seq", "Sequence"), ("file", "FileVars"), ("bench", "BenchVars"))
 
     def _var_section_title(self, key):
         seq, f = self.cur_seq, self.cur_file
-        return {"seq": f"Sequence · {seq.name}   (Params, Locals)",
-                "file": f"FileVars · {f.name}   (all the sequences of the file)",
-                "bench": f"Bench · {self.ws.bench.name}   (station: every file and the UUT flow)"}[key]
+        return {"seq": f"Sequence · {seq.name}",
+                "file": f"FileVars · {f.name}{self._mark(self.cur[0])}",
+                "bench": f"BenchVars · {self.ws.bench.name}{self._mark('bench')}"}[key]
+
+    def _var_header_text(self, key):
+        seq = self.cur_seq
+        n = {"seq": seq and len(seq.params) + len(seq.locals), "file": len(self.cur_file.globals),
+             "bench": len(self.ws.bench.variables)}[key] if seq else 0
+        return (("▸ " if key in self._vars_collapsed else "▾ ")
+                + (self._var_section_title(key) if seq else "") + ("" if n else "   — none"))
 
     def refresh_vars(self):
         """One section per level, each with a header row (click: collapse / expand). A header row
@@ -2253,7 +2368,7 @@ class EditorWindow(QMainWindow):
         self._vars_collapsed = collapsed
         content = {"seq": [("Params", v) for v in seq.params] + [("Locals", v) for v in seq.locals],
                    "file": [("FileVars", v) for v in f.globals],
-                   "bench": [("Bench", v) for v in self.ws.bench.variables]}
+                   "bench": [("BenchVars", v) for v in self.ws.bench.variables]}
         rows = []
         for key, _ in self.VAR_SECTIONS:
             rows.append((None, key))
@@ -2273,9 +2388,7 @@ class EditorWindow(QMainWindow):
         for r, (sc, v) in enumerate(rows):
             if sc is None:                               # section header
                 section = v
-                n_vars = len(content[v])
-                h = QTableWidgetItem(("▸ " if v in collapsed else "▾ ") + self._var_section_title(v)
-                                     + ("" if n_vars else "   — none"))
+                h = QTableWidgetItem(self._var_header_text(v))
                 h.setFlags(Qt.ItemIsEnabled)
                 hf = QFont(h.font())
                 hf.setBold(True)
@@ -2284,9 +2397,9 @@ class EditorWindow(QMainWindow):
                 h.setForeground(brush("group_fg"))
                 h.setToolTip("Click to collapse / expand · right-click: new variable")
                 self.vars.setItem(r, 0, h)
-                for c in range(1, 7):
+                for c in range(1, 9):
                     self.vars.setItem(r, c, QTableWidgetItem(""))
-                self.vars.setSpan(r, 0, 1, 7)
+                self.vars.setSpan(r, 0, 1, 9)
                 self.vars.setRowHidden(r, False)
                 continue
             self.vars.setRowHidden(r, section in collapsed)
@@ -2314,25 +2427,35 @@ class EditorWindow(QMainWindow):
                 fk = QFont(mono)
                 fk.setItalic(True)
                 vi.setFont(fk)
-                vi.setToolTip(f"Kept from the last run (station state); declared value: {format_value(v.value)}\n"
+                vi.setToolTip(f"Kept from the last run; declared value: {format_value(v.value)}\n"
                               "Edit to restart from a new value · right-click › Forget kept value")
             if live and not (self.mode == "paused" and frame is not None):
                 vi.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             if frame is not None:
-                vi.setForeground(brush("live"))
+                key = self._var_key(sc, v.name, frame.file.name, frame.seq.name)
+                vi.setForeground(brush(T["fail"] if self._var_red(key, vi.text()) else "live"))
             last = self._last_run_value(seq, f, sc, v)
             li = QTableWidgetItem("" if last is _NONE else format_value(last))
             li.setFont(mono)
             li.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             li.setForeground(brush("dim"))
             ki = QTableWidgetItem("")
-            if sc in ("FileVars", "Bench"):
+            if sc in ("FileVars", "BenchVars"):
                 ki.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable |
                             (Qt.ItemIsUserCheckable if not live else Qt.NoItemFlags))
                 ki.setCheckState(Qt.Checked if v.persistent else Qt.Unchecked)
             else:
                 ki.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            for c, item in enumerate((a, n, ti, d, vi, li, ki)):
+            b = self.var_breaks.get(self._var_key(sc, v.name), {"on": False, "when": ""})
+            bi = QTableWidgetItem("")
+            bi.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            bi.setCheckState(Qt.Checked if b["on"] else Qt.Unchecked)
+            wi = QTableWidgetItem(b["when"])
+            wi.setFont(mono)
+            wi.setToolTip("Empty: break on change · a comparison: break when it becomes true (> 30, == 0)")
+            if not b["on"]:
+                wi.setForeground(brush("dim"))
+            for c, item in enumerate((a, n, ti, d, vi, li, ki, bi, wi)):
                 self.vars.setItem(r, c, item)
         self._building = False
 
@@ -2355,6 +2478,8 @@ class EditorWindow(QMainWindow):
             it = self.vars.item(r, 4)
             if it and sc is not None:
                 it.setText(format_value(self.engine._store(frame, sc).get(v.name, "")))
+                key = self._var_key(sc, v.name, frame.file.name, frame.seq.name)
+                it.setForeground(brush(T["fail"] if self._var_red(key, it.text()) else "live"))
         self._building = False
 
     def on_var_item_changed(self, item):
@@ -2394,14 +2519,21 @@ class EditorWindow(QMainWindow):
             self.refresh_vars()
         elif c == 6:
             on = item.checkState() == Qt.Checked
-            if sc in ("FileVars", "Bench") and on != v.persistent:
+            if sc in ("FileVars", "BenchVars") and on != v.persistent:
                 v.persistent = on
                 if not on and v.kept is not None:
                     v.kept = None
                     self._save_state()
-                self.log(f"{sc}.{v.name}: " + ("persistent (kept between runs)" if on else
-                                                "reset to its value at every run"), "info")
+                self.log(f"{sc}.{v.name}: " + ("kept between runs" if on else
+                                                "not kept: starts from its value at every run"), "info")
                 self.commit()
+        elif c == 7:
+            b = self.var_breaks.get(self._var_key(sc, v.name), {"when": ""})
+            self.set_var_break(sc, v.name, item.checkState() == Qt.Checked, b["when"])
+        elif c == 8:
+            b = self.var_breaks.get(self._var_key(sc, v.name), {"on": False})
+            when = item.text().strip()
+            self.set_var_break(sc, v.name, b["on"] or bool(when), when)
         elif c == 4:
             try:
                 val = parse_value_text(v.type, item.text())
@@ -2425,7 +2557,7 @@ class EditorWindow(QMainWindow):
         try:
             state.save(self.ws)
         except OSError as e:
-            self.log(f"Station state not saved: {e}", "error")
+            self.log(f"Kept values not saved: {e}", "error")
 
     def forget_kept(self, v):
         v.kept = None
@@ -2469,7 +2601,7 @@ class EditorWindow(QMainWindow):
         new.setObjectName("vars_new")
         new.setEnabled(edit)
         for label, sc, d in (("Params · input", "Params", "in"), ("Params · output", "Params", "out"),
-                             ("Locals", "Locals", "in"), ("FileVars", "FileVars", "in"), ("Bench", "Bench", "in")):
+                             ("Locals", "Locals", "in"), ("FileVars", "FileVars", "in"), ("BenchVars", "BenchVars", "in")):
             new.addAction(label, lambda sc=sc, d=d: self.add_variable(sc, d))
         if row is None or row < 0 or row >= len(getattr(self, "var_rows", [])) or self.var_rows[row][0] is None:
             return m
@@ -2493,7 +2625,7 @@ class EditorWindow(QMainWindow):
                 a = dm.addAction(d, lambda d=d: self._set_var_item(row, 3, d))
                 a.setCheckable(True)
                 a.setChecked(d == v.direction)
-        if sc in ("FileVars", "Bench"):
+        if sc in ("FileVars", "BenchVars"):
             a = m.addAction("Keep between runs",
                             lambda: self.vars.item(row, 6).setCheckState(
                                 Qt.Unchecked if v.persistent else Qt.Checked))
@@ -2505,6 +2637,11 @@ class EditorWindow(QMainWindow):
                 a.setObjectName("forget_kept")
                 a.setEnabled(edit)
         m.addAction("Copy reference", lambda: QApplication.clipboard().setText(f"{sc}.{v.name}"))
+        b = self.var_breaks.get(self._var_key(sc, v.name), {"on": False, "when": ""})
+        a = m.addAction("Break" + (f" when {b['when']}" if b["when"] else " on change"),
+                        lambda: self.set_var_break(sc, v.name, not b["on"], b["when"]))
+        a.setCheckable(True)
+        a.setChecked(b["on"])
         m.addSeparator()
         a = m.addAction("Delete\tDel", self.delete_variable)
         a.setEnabled(edit)
@@ -2660,6 +2797,7 @@ class EditorWindow(QMainWindow):
         # refresh to update "breakpoint inside" markers on collapsed blocks
         self.refresh_steps()
         if self.mode != "idle":
+            self.refresh_marks()
             self.update_highlight()
 
     def toggle_breakpoints(self):
@@ -2728,8 +2866,8 @@ class EditorWindow(QMainWindow):
     def insert_step(self, stype):
         if not self.editable():
             return
-        if STEP_TYPES[stype].get("uut_flow_only") and self.cur_file.kind != "flow":
-            self.log(f"{stype} can only be used in the UUT flow", "warn")
+        if STEP_TYPES[stype].get("flow_only") and self.cur_file.kind != "flow":
+            self.log(f"{stype} can only be used in the flow", "warn")
             return
         g, pos = self._insert_pos()
         s = Step.make(stype)
@@ -2794,12 +2932,17 @@ class EditorWindow(QMainWindow):
         for i in idx:
             c = Step.from_dict(copy.deepcopy(self.cur_seq.groups[g][i].to_dict()))
             c.id = Step.make("Log").id
-            c.breakpoint = False
+            c.breakpoint, c.bp_cond = False, ""
             clones.append(c)
         self.cur_seq.groups[g][idx[-1] + 1:idx[-1] + 1] = clones
         self.commit()
         self.refresh_steps(select_ids=[clones[0].id])
         self.refresh_props()
+
+    def cut_steps(self):
+        if self.editable() and self.selected_steps():
+            self.copy_steps()
+            self.delete_steps()
 
     def copy_steps(self):
         self.clipboard = [copy.deepcopy(s.to_dict()) for s in self._unit_steps()]
@@ -2922,7 +3065,7 @@ class EditorWindow(QMainWindow):
         ins.setEnabled(edit)
         kind = self.kind_of(self.cur_file)
         for title, types in STEP_CATALOG:
-            allowed = [t for t in types if not (STEP_TYPES[t].get("uut_flow_only") and kind != "flow")]
+            allowed = [t for t in types if not (STEP_TYPES[t].get("flow_only") and kind != "flow")]
             if not allowed:
                 continue
             sub = ins.addMenu(title)
@@ -2934,7 +3077,7 @@ class EditorWindow(QMainWindow):
         act(ins, "Search…\tCtrl+I", self.focus_step_catalog)
         m.addSeparator()
         # edit
-        act(m, "Cut\tCtrl+X", lambda: (self.copy_steps(), self.delete_steps()), edit and bool(sel))
+        act(m, "Cut\tCtrl+X", self.cut_steps, edit and bool(sel))
         act(m, "Copy\tCtrl+C", self.copy_steps, bool(sel))
         act(m, "Paste\tCtrl+V", self.paste_steps, edit and bool(self.clipboard))
         act(m, "Duplicate\tCtrl+D", self.duplicate_steps, edit and bool(sel))
@@ -2943,8 +3086,10 @@ class EditorWindow(QMainWindow):
         m.addSeparator()
         self.build_run_mode_menu(m, sel)
         # run & debug
-        rd = m.addMenu("Run and debug")
-        act(rd, "Run selected steps\tCtrl+R", lambda: self.start_run("sel"), edit and bool(sel))
+        rd = m.addMenu("Run")
+        paused = self.mode == "paused" and self.engine.inter is None
+        act(rd, "Run selected steps\tCtrl+R", self.run_selected, (edit or paused) and bool(sel))
+        act(rd, "Next step here\tCtrl+Shift+F10", self.set_next_here, paused and one is not None)
         act(rd, "Breakpoint on/off\tF9", self.toggle_breakpoints, bool(sel))
         # view
         vw = m.addMenu("View")
@@ -2994,7 +3139,7 @@ class EditorWindow(QMainWindow):
                 self.refresh_steps()
         e.editingFinished.connect(desc)
         form.addRow("Description", e)
-        form.addRow("File", QLabel(f"{f.name}  ({'UUT flow' if f.kind == 'flow' else 'test sequence'})"))
+        form.addRow("File", QLabel(f"{f.name}  ({'flow' if f.kind == 'flow' else 'test sequence file'})"))
         self._props_form = form
         if f.kind == "flow":
             c = QComboBox()
@@ -3134,7 +3279,7 @@ class EditorWindow(QMainWindow):
                         f_.setBold(True)
                         it.setFont(f_)
                     grp = g
-                    if g == "Numeric":
+                    if g == "Number":
                         w.addItem(f"    {text}   ·  {code}", code)
                     else:
                         w.addItem(("    " if g != "None" else "") + text, code)
@@ -3239,7 +3384,9 @@ class EditorWindow(QMainWindow):
                 w.textChanged.connect(lambda t, k=key, kd=kind, ww=w: changed(k, kd, ww, t))
                 w.editingFinished.connect(self.commit)
                 if kind == "expr_opt":
-                    w.setPlaceholderText("(none)")
+                    decl = self.ws.bench.python
+                    default = key == "timeout" and isinstance(decl, dict) and decl.get("timeout_s")
+                    w.setPlaceholderText(f"{default} (bench)" if default else "(none)")
                 if kind == "expr_list":
                     w.setPlaceholderText("arg1, arg2, …")
             elif kind in ("text", "instr_list"):
@@ -3303,8 +3450,8 @@ class EditorWindow(QMainWindow):
                     QTimer.singleShot(0, self.refresh_props)
                 w.currentTextChanged.connect(on_cb)
                 cb = step.props.get(key, "")
-                where = ("test sequence override" if self.ws.client.seq(cb)
-                         else "UUT flow default" if self.ws.flow.seq(cb) else "not implemented")
+                where = ("test sequence file override" if self.ws.client.seq(cb)
+                         else "flow default" if self.ws.flow.seq(cb) else "not implemented")
                 lab = QLabel(where)
                 lab.setStyleSheet(f"color:{T['dim']};")
                 h = QHBoxLayout()
@@ -3415,7 +3562,7 @@ class EditorWindow(QMainWindow):
             if step.run_mode != "Normal":
                 parts.append(step.run_mode.lower())
             if step.breakpoint:
-                parts.append("breakpoint")
+                parts.append("breakpoint" + (" (conditional)" if step.bp_cond.strip() else ""))
             if (p.get("comment") or "").strip():
                 parts.append("note")
             open_ = self._exec_open or bool(parts)
@@ -3426,8 +3573,8 @@ class EditorWindow(QMainWindow):
             tog.setAutoRaise(True)
             tog.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             tog.setArrowType(Qt.DownArrow if open_ else Qt.RightArrow)
-            tog.setText("Execution" + (f"   ·  {', '.join(parts)}" if parts else ""))
-            tog.setToolTip("Precondition, error handling, looping, enable/breakpoint, notes")
+            tog.setText("Options" + (f"   ·  {', '.join(parts)}" if parts else ""))
+            tog.setToolTip("Precondition, error handling, loop, run mode, breakpoint, notes")
             tog.setStyleSheet(f"QToolButton{{color:{T['dim']}; font-weight:600; border:none; padding:6px 0 2px 0;}}")
             form.addRow(tog)
             first_exec_row = form.rowCount()
@@ -3483,7 +3630,7 @@ class EditorWindow(QMainWindow):
             en.setCurrentText(step.run_mode)
             en.setEnabled(len(run_modes_for(step.type)) > 1)
             set_tip(en, "Normal: run the step · Skip: do not run it (a For/If skips its block)\n"
-                        "Force Pass / Force Fail: do not run it, set its status (counted in the UUT result)")
+                        "Force Pass / Force Fail: do not run it, set its status (counted in the UUT outcome)")
             en.currentTextChanged.connect(lambda t: self.set_run_mode(t, [step]))
             bp = QCheckBox("Breakpoint")
             bp.setChecked(step.breakpoint)
@@ -3492,6 +3639,21 @@ class EditorWindow(QMainWindow):
             row.addWidget(bp)
             row.addStretch()
             form.addRow("Run mode", row)
+            brow = QHBoxLayout()
+            bc = ExprEdit(step.bp_cond, cands)
+            bc.setObjectName("bp_cond")
+            bc.setPlaceholderText("(always)")
+            set_tip(bc, "The breakpoint stops only when this expression is true (empty = always)")
+
+            def on_bc(t):
+                step.bp_cond = t
+                set_err(bc, validate_expr(t, names, allow_empty=True))
+                self.touch_step(step)
+            bc.textChanged.connect(on_bc)
+            bc.editingFinished.connect(self.commit)
+            set_err(bc, validate_expr(step.bp_cond, names, allow_empty=True))
+            brow.addWidget(bc, 1)
+            form.addRow("Break if", brow)
             note = QLineEdit(step.props.get("comment", ""))
             note.setPlaceholderText("free note")
             note.textChanged.connect(lambda t: step.props.__setitem__("comment", t))
@@ -3518,7 +3680,7 @@ class EditorWindow(QMainWindow):
             form.addRow(lab)
 
     def _apply_measure_mode(self, step, widgets):
-        """Test steps: show only the rows of the source mode and of the comparison."""
+        """Test steps: show only the rows of the source mode and of the check."""
         if step.type != "Test":
             return
         form = getattr(self, "_props_form", None)
@@ -3581,7 +3743,7 @@ class EditorWindow(QMainWindow):
             if p.direction == "out":
                 w = QComboBox()
                 w.setEditable(True)
-                w.addItems([""] + [c for c in var_cands if not c.startswith("Bench.")])
+                w.addItems([""] + [c for c in var_cands if not c.startswith("BenchVars.")])
                 w.setCurrentText(val)
                 w.lineEdit().setFont(mono)
                 w.lineEdit().setPlaceholderText("(not returned)")
@@ -3699,7 +3861,7 @@ class EditorWindow(QMainWindow):
         for pn, p in decl.items():
             if mapping.get(pn, "").strip():
                 continue
-            scopes = ("Locals", "Params", "FileVars") if p.direction == "out" else ("Locals", "Params", "FileVars", "Bench")
+            scopes = ("Locals", "Params", "FileVars") if p.direction == "out" else ("Locals", "Params", "FileVars", "BenchVars")
             for sc in scopes:
                 var = names[sc].get(pn)
                 if var is not None and (p.direction == "in" or var.type == p.type):
@@ -3917,7 +4079,7 @@ class EditorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ results / output
     def clear_run_views(self):
-        """F5 (UUT flow): a new UUT. Output, Results, Messages and TC trace start empty: what
+        """F5 (flow): a new UUT. Output, Results, Log and TC trace start empty: what
         the previous UUTs did is in the database and in their run diaries (logs/). The lists of
         the engine are emptied by the start job, in the thread of the engine."""
         self.log_entries.clear()
@@ -3928,7 +4090,7 @@ class EditorWindow(QMainWindow):
         self.side_tabs.setTabText(1, "Results")
         self._messages_shown = 0
         self.messages.setRowCount(0)
-        self.side_tabs.setTabText(self.side_tabs.indexOf(self.messages.parentWidget()), "Messages")
+        self.side_tabs.setTabText(self.side_tabs.indexOf(self.messages.parentWidget()), "Log")
         self._trace_shown = 0
         self.trace_view.clear()
         self.side_tabs.setTabText(self.side_tabs.indexOf(self.trace_tab), "TC trace")
@@ -3959,7 +4121,7 @@ class EditorWindow(QMainWindow):
         self._messages_shown = len(ms)
         self.messages.scrollToBottom()
         i = self.side_tabs.indexOf(self.messages.parentWidget())
-        self.side_tabs.setTabText(i, f"Messages ({len(ms)})")
+        self.side_tabs.setTabText(i, f"Log ({len(ms)})")
 
     def write_diary(self):
         """The Output of the run, in a text file per run (logs/<date>_run<id>_<serial>.log)."""
@@ -4168,82 +4330,185 @@ class EditorWindow(QMainWindow):
         self.refresh_props()
 
     # ------------------------------------------------------------------ files
-    def save_files(self):
-        if not self.editable():
-            return
-        d = QFileDialog.getExistingDirectory(self, "Folder for sequences and UUT flow",
-                                             self.save_dir or os.getcwd())
-        if not d:
-            return
-        self.save_dir = d
-        for f in self.ws.files():
-            with open(os.path.join(d, f.name), "w", encoding="utf-8") as fh:
-                json.dump(f.to_dict(), fh, indent=2, ensure_ascii=False)
-        with open(os.path.join(d, "bench.json"), "w", encoding="utf-8") as fh:
-            json.dump(self.ws.bench.to_dict(), fh, indent=2, ensure_ascii=False)
-        self.log(f"Saved {self.ws.client.name}, {self.ws.flow.name}, bench.json to {d}", "db")
+    def _file_json(self, key):
+        return json.dumps(getattr(self.ws, key).to_dict())
 
-    def open_files(self):
+    def _file_name(self, key):
+        return os.path.basename(self.paths[key]) if self.paths.get(key) else self.ws.client.name
+
+    def _not_saved(self, why):
+        self.log(f"Not saved: {why}", "error")
+        if not AUTO:
+            QMessageBox.warning(self, "Save", f"Not saved:\n{why}")
+        return False
+
+    def _may_discard(self, what, keys=FILE_KEYS):
+        """Unsaved changes in these files: Save, Discard or Cancel. True when the caller may go on."""
+        self.refresh_marks()
+        keys = [k for k in keys if k in self.modified]
+        if not keys or AUTO:
+            return True
+        save = QMessageBox.Save if len(keys) == 1 else QMessageBox.SaveAll
+        r = QMessageBox.question(self, what, "Unsaved changes in:\n\n"
+                                 + "\n".join("    " + self._file_name(k) for k in keys),
+                                 save | QMessageBox.Discard | QMessageBox.Cancel, save)
+        if r == save:
+            return self._save(keys)
+        return r == QMessageBox.Discard
+
+    def save_file(self):
+        """Save: the file of the sequence on screen, only that one. True when it is on disk."""
         if not self.editable():
-            return
-        path, _ = QFileDialog.getOpenFileName(self, "Open test sequence file", self.save_dir or os.getcwd(),
-                                              "TCSeq sequences (*.tcseq);;All (*)")
-        if not path:
-            return
-        from .model import Bench, SeqFile
-        d = os.path.dirname(path)
+            return False
+        key = self.cur[0]
+        self.refresh_marks()
+        if self.paths[key] and key not in self.modified:
+            self.log(f"{self._file_name(key)}: no changes to save", "info")
+            return True
+        return self._save([key])
+
+    def save_all(self):
+        """Every file with unsaved changes, the bench included."""
+        if not self.editable():
+            return False
+        self.refresh_marks()
+        if not self.modified:
+            self.log("No changes to save", "info")
+            return True
+        return self._save(self.modified)
+
+    def _save(self, keys):
+        """Write these files; a test sequence file never saved asks its name. It stops at the first
+        one not saved."""
+        if not self.editable():
+            return False
+        for key in list(keys):
+            if not self.paths[key]:
+                if not self.save_as():
+                    return False
+            elif not (self._overwrite_ok(key) and self._write_file(key)):
+                return False
+        return True
+
+    def _overwrite_ok(self, key):
+        """A file changed on disk since it was opened (an editor, another TCSeq) is overwritten only
+        if the user says so."""
+        path = self.paths[key]
+        now = files.read_text(path)
+        if now is None or now == self._on_disk.get(key):
+            return True
+        if not AUTO:
+            r = QMessageBox.question(self, "Save", f"{path}\n\nchanged on disk after TCSeq opened it. "
+                                     "Saving overwrites those changes. Overwrite?",
+                                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            if r == QMessageBox.Yes:
+                return True
+        self.log(f"Not saved: {path} changed on disk after TCSeq opened it", "error")
+        return False
+
+    def _write_file(self, key):
+        path = self.paths[key]
         try:
-            with open(path, encoding="utf-8") as fh:
-                client = SeqFile.from_dict(json.load(fh))
-            flow = self.ws.flow
-            for name in os.listdir(d):
-                if name.endswith(".tcflow"):
-                    with open(os.path.join(d, name), encoding="utf-8") as fh:
-                        flow = SeqFile.from_dict(json.load(fh))
-            bench = self.ws.bench
-            if os.path.exists(os.path.join(d, "bench.json")):
-                with open(os.path.join(d, "bench.json"), encoding="utf-8") as fh:
-                    bench = Bench.from_dict(json.load(fh))
-        except Exception as e:
-            QMessageBox.warning(self, "Open", f"Error: {e}")
-            return
-        self.ws = Workspace(client, flow, bench)
+            files.write_json(path, getattr(self.ws, key).to_dict())
+        except OSError as e:
+            return self._not_saved(e)
+        self._saved[key] = self._file_json(key)
+        self._on_disk[key] = files.read_text(path)
+        self.refresh_marks()
+        self.log(f"Saved {path}", "db")
+        return True
+
+    def save_as(self):
+        """The test sequence file with another name: the flow is one, with its place."""
+        if not self.editable():
+            return False
+        start = self.paths["client"] or os.path.join(files.SEQ_DIR, self.ws.client.name)
+        path = (os.environ.get("TCSEQ_SAVE_AS") if AUTO else
+                QFileDialog.getSaveFileName(self, "Save test sequence file", start,
+                                            "TCSeq test sequence files (*.tcseq)")[0])
+        if not path:
+            return False
+        if not path.endswith(".tcseq"):
+            path += ".tcseq"
+        try:
+            files.check_place(path, self.paths["flow"])
+        except files.FilesError as e:
+            return self._not_saved(e)
+        before = self.ws.client.name, self.paths["client"]
+        self.ws.client.name, self.paths["client"] = os.path.basename(path), path
+        if not self._write_file("client"):
+            self.ws.client.name, self.paths["client"] = before
+            self.refresh_marks()
+            return False
+        for stack in (self.undo_stack, self.redo_stack):    # Undo does not bring the old name back
+            for i, j in enumerate(stack):
+                d = json.loads(j)
+                d["client"]["name"] = self.ws.client.name
+                stack[i] = json.dumps(d)
+        self.refresh_vars()
+        return True
+
+    def _set_client(self, client, path):
+        """Another test sequence file in the editor; the bench and the flow stay."""
+        self.ws = Workspace(client, self.ws.flow, self.ws.bench)
+        self.paths["client"] = path
         kept = state.load(self.ws)
         if kept:
-            self.log(f"Station state: {', '.join(kept)} start from the value kept at the last run", "db")
+            self.log(f"Kept values: {', '.join(kept)} start from the value kept at the last run", "db")
         self.engine.ws = self.ws
-        if self.link.connected:             # the instruments TestCore has may differ
-            def done(notes, err):
-                if isinstance(err, TcError):
-                    self.log(f"[TC] {err}", "error")
-                elif err is not None:
-                    self._engine_crashed(err)
-                else:
-                    for n in notes:
-                        self.log(f"[TC] {n}", "warn")
-            self.worker.submit(lambda: self.link.sync(bench), done, "instruments of the station")
         self.cur = ("client", client.sequences[0].name if client.sequences else "")
         self.undo_stack = [self.ws.to_json()]
         self.redo_stack = []
-        self.save_dir = d
+        self._saved["client"] = self._file_json("client")       # the flow and the bench keep their changes
+        self._on_disk["client"] = files.read_text(path) if path else None
+        self.refresh_marks()
         self.refresh_all()
         self.revalidate()
+
+    def new_file(self):
+        if not self.editable() or not self._may_discard("New", ["client"]):
+            return
+        self._set_client(files.new_seq(), None)
+        self.log("New test sequence file: Save gives it a name in " + files.SEQ_DIR, "info")
+
+    def open_files(self, path=None):
+        if not self.editable() or not self._may_discard("Open", ["client"]):
+            return
+        if not path:
+            start = os.path.dirname(self.paths["client"]) if self.paths["client"] else files.SEQ_DIR
+            path, _ = QFileDialog.getOpenFileName(self, "Open test sequence file", start,
+                                                  "TCSeq test sequence files (*.tcseq);;All (*)")
+        if not path:
+            return
+        try:
+            client = files.load_seq(path)
+            files.check_place(path, self.paths["flow"])
+        except files.FilesError as e:
+            self.log(f"Open: {e}", "error")
+            if not AUTO:
+                QMessageBox.warning(self, "Open", str(e))
+            return
+        self._set_client(client, path)
         self.log(f"Opened {path}", "info")
 
     # ------------------------------------------------------------------ execution
     def update_mode_ui(self):
         idle = self.mode == "idle"
-        for a in [self.a_open, self.a_save, self.a_run_flow, self.a_run_seq, self.a_run_sel,
+        for a in [self.a_new, self.a_open, self.a_save, self.a_run_flow, self.a_run_seq,
                   self.a_validate, self.a_insert] + self.edit_actions:
             a.setEnabled(idle)
+        paused = self.mode == "paused" and self.engine.inter is None
+        self.a_run_sel.setEnabled(idle or paused)
+        self.a_next.setEnabled(paused)
         self.a_undo.setEnabled(idle and len(self.undo_stack) > 1)
         self.a_redo.setEnabled(idle and bool(self.redo_stack))
         self.a_pause.setEnabled(self.mode in ("running", "paused"))
         self.a_stop.setEnabled(not idle)
-        self.a_over.setEnabled(self.mode == "paused")
-        self.a_into.setEnabled(self.mode == "paused")
-        self.a_out.setEnabled(self.mode == "paused")
-        self.a_pause.setText("▶ Resume" if self.mode == "paused" else "⏸ Pause")
+        self.a_over.setEnabled(paused)
+        self.a_into.setEnabled(paused)
+        self.a_out.setEnabled(paused)
+        self.a_pause.setText("▶  Resume" if self.mode == "paused" else "⏸  Pause")
+        self.a_pause.setIconText("▶ Resume" if self.mode == "paused" else "⏸ Pause")
         for b in [self.b_insert]:
             b.setEnabled(idle)
         self.catalog.setEnabled(idle)
@@ -4255,9 +4520,7 @@ class EditorWindow(QMainWindow):
         for w_ in [self.seq_header] + self.header_buttons:     # during the run: the banner
             w_.setVisible(idle)
         self.update_run_banner()            # RUNNING / PAUSED / STOPPING
-        info = self.engine.run_info
-        self.st_info.setText(f"UUT {info['serial']} · run #{info['id']}" if info and not idle else
-                             f"{self.ws.client.name} · UUT flow {self.ws.flow.name} · bench {self.ws.bench.name}")
+        self.refresh_marks()                # title, * of the unsaved files, Save as, Save all
 
     def start_run(self, kind):
         if not self.editable():
@@ -4285,11 +4548,11 @@ class EditorWindow(QMainWindow):
             self.log(f"Run blocked: {len(issues)} validation errors", "error")
             self.show_issues()
             if not AUTO:
-                QMessageBox.warning(self, "Validazione", f"{len(issues)} validation errors.\n"
+                QMessageBox.warning(self, "Validation", f"{len(issues)} validation errors.\n"
                                     "Sequences must be valid before running.")
             return
         self.engine.ws = self.ws
-        label = {"flow": f"UUT flow › {self.ws.flow.entry}",
+        label = {"flow": f"Flow › {self.ws.flow.entry}",
                  "seq": f"{self.cur_file.name} › {self.cur_seq.name}",
                  "sel": f"{len(subset or [])} steps of {self.cur_seq.name}"}[kind]
         if kind == "flow":
@@ -4335,6 +4598,9 @@ class EditorWindow(QMainWindow):
         self.mode = "running"
         self.view_frame = None
         self.step_until = None
+        self._vars_shown = {}
+        self.watch_hit = ""
+        self._run_tabs(True)
         self.timer.setInterval(SPEEDS[self.speed_idx])
         self.update_mode_ui()
         self.refresh_props()
@@ -4351,22 +4617,36 @@ class EditorWindow(QMainWindow):
         # no ticks while the worker advances (at full speed the timer would compete with it
         # for the interpreter): _advanced starts the timer again
         self.timer.stop()
-        self.worker.submit(lambda: self._advance(batch, until), self._advanced, "run")
+        watches = self._watch_breaks()
+        self.worker.submit(lambda: self._advance(batch, until, watches), self._advanced, "run")
 
-    def _advance(self, batch, until):
+    def _advance(self, batch, until, watches=()):
         """Worker thread: up to `batch` pause points, stopping where the GUI must look (end of the
         run, a Wait, a breakpoint, the end of a step over, a pause asked meanwhile, 50 ms)."""
         e = self.engine
         t0 = time.perf_counter()
+        inter = e.inter is not None
         for _ in range(batch):
             if not e.advance():
                 return "end"
+            hit = e.check_watches(watches) if watches else ""
+            if inter and e.inter is None and not e.terminating:
+                return "back"               # the rows run while paused are done
             if e.in_step:
                 return "wait"               # a Wait is running: nothing to check, nothing to do
-            if e.frames[-1].step.breakpoint:
+            if e.inter is not None:         # the rows run while paused do not stop
+                continue
+            if hit:                         # stop at the next row worth a stop (not End, Else)
+                after = f" (after {e.last_step.name})" if e.last_step is not None else ""
+                self.watch_hit = "; ".join(x for x in (self.watch_hit, hit + after) if x)
+            if e.break_here():
+                self.watch_hit = ""
                 return "breakpoint"
-            if until is not None and until(e.frames):
-                return "over"
+            if self.watch_hit and e.frames[-1].step.type not in self.NO_STOP:
+                e.bp_note, self.watch_hit = self.watch_hit, ""
+                return "watch"
+            if until is not None and self.step_until is until and until(e.frames):
+                return "over"       # (a Stop meanwhile ends the step over)
             if self.mode != "running" or time.perf_counter() - t0 > 0.05:
                 break
         return "ok"
@@ -4384,7 +4664,17 @@ class EditorWindow(QMainWindow):
             return
         if res == "breakpoint" and self.mode == "running":
             fr = self.engine.frames[-1]
-            self.log(f"Breakpoint: {fr.seq.name} › {fr.step.name}", "warn")
+            note = self.engine.bp_note
+            self.log(f"Breakpoint: {fr.seq.name} › {fr.step.name}" + (f" ({note})" if note else ""), "warn")
+            self.pause()
+            return
+        if res == "watch" and self.mode == "running":
+            self.log(f"Break on variable: {self.engine.bp_note}", "warn")
+            self.pause()
+            return
+        if res == "back":
+            fr = self.engine.frames[-1]
+            self.log(f"Run selected: done, paused again at {fr.seq.name} › {fr.step.name}", "info")
             self.pause()
             return
         if res == "over":
@@ -4424,17 +4714,19 @@ class EditorWindow(QMainWindow):
 
     def show_banner(self):
         e = self.engine
-        st = e.uut_status()
+        st = e.uut_outcome()
         u = e.uut
         color = {"Passed": T["pass"], "Failed": T["fail"], "Error": T["fail"]}.get(st, T["out"])
         serial = e.serial
-        who = f"UUT {esc(serial)}" if serial else "Result"
+        who = f"UUT {esc(serial)}" if serial else "Run"
         dur = self.fmt_time(e.elapsed)
         self.run_banner.setText(
             f"<span style='font-size:20px; font-weight:800; color:{color}'>{who} · {st.upper()}</span>"
             f"&nbsp;&nbsp;&nbsp;<span style='color:{T['dim']}'>{u['PASS']} pass · {u['FAIL']} fail · "
             f"{u['Error']} error · {u['Recorded']} recorded"
             + (f" · <span style='color:{T['log']['warn']}'>{u['forced']} forced</span>" if u.get("forced") else "")
+            + (f" · <span style='color:{T['log']['warn']}'>{u['interactive']} interactive</span>"
+               if u.get("interactive") else "")
             + (f" · <span style='color:{T['log']['warn']}'>{u['Tripped']} tripped</span>" if u.get("Tripped") else "")
             + f" · {dur}</span>")
         self.run_banner.setStyleSheet(f"background:{T['base']}; border:1px solid {color}; "
@@ -4465,7 +4757,10 @@ class EditorWindow(QMainWindow):
         who = f"UUT {esc(e.serial)}" if e.serial else esc(frames[0].seq.name)
         u = e.uut
         counts = (f"{u['PASS']} pass · {u['FAIL']} fail · {u['Error']} error"
+                  + (f" · {u['interactive']} interactive" if u.get("interactive") else "")
                   + (f" · {u['Tripped']} tripped" if u.get("Tripped") else "") + f" · {self.fmt_time(e.elapsed)}")
+        if e.inter is not None:
+            state = "RUN SELECTED"
         parts = []
         for i, fr in enumerate(frames):
             col = T["arrow"] if i == len(frames) - 1 else T["arrow2"]
@@ -4586,6 +4881,99 @@ class EditorWindow(QMainWindow):
         self.stack_list.blockSignals(False)
         self._building = False
 
+    # ---- breaks on variables: Engine.check_watches reads them after every step
+    WHEN_RE = re.compile(r"^\s*(==|!=|>=|<=|=|>|<)\s*(.+?)\s*$")
+
+    def _var_key(self, sc, name, file=None, seq=None):
+        """Which variable: Params and Locals of a sequence, FileVars of a file, BenchVars."""
+        file = file or self.cur_file.name
+        seq = seq or self.cur_seq.name
+        if sc in ("Params", "Locals"):
+            return (sc, file, seq, name)
+        return (sc, file, None, name) if sc == "FileVars" else (sc, None, None, name)
+
+    def _when_error(self, when):
+        """None if the When text is right: empty (change) or a comparison with an expression."""
+        if not when.strip():
+            return None
+        m = self.WHEN_RE.match(when)
+        if not m:
+            return "empty (break on change) or a comparison: > 30, == 0, != Locals.last"
+        return validate_expr(m.group(2), scope_names(self.ws, self.cur_seq))
+
+    def set_var_break(self, sc, name, on, when):
+        """Break on the variable sc.name of the shown sequence. Returns the error text or None."""
+        err = self._when_error(when)
+        if err:
+            self.log(f"Break on {sc}.{name}: {err}", "warn")
+            self.refresh_vars()
+            return err
+        m = self.WHEN_RE.match(when)
+        when = f"{'==' if m.group(1) == '=' else m.group(1)} {m.group(2)}" if m else ""
+        key = self._var_key(sc, name)
+        if on or when:
+            self.var_breaks[key] = {"on": bool(on), "when": when}
+        else:
+            self.var_breaks.pop(key, None)
+        self.refresh_vars()
+        return None
+
+    def _watch_breaks(self):
+        """The active breaks as the engine reads them (Engine.check_watches; copies for the worker)."""
+        out = []
+        for (sc, file, seq, name), b in self.var_breaks.items():
+            if not b["on"]:
+                continue
+            ref = f"{sc}.{name}"
+            m = self.WHEN_RE.match(b["when"])
+            out.append({"id": f"{sc}|{file}|{seq}|{name}", "file": file, "seq": seq,
+                        "expr": f"{ref} {m.group(1)} {m.group(2)}" if m else ref,
+                        "brk": "true" if m else "change"})
+        return out
+
+    def _vars_now(self):
+        """Value texts of the variables where the run is (innermost frame of each sequence)."""
+        e = self.engine
+        out = {}
+        for fr in e.frames:
+            for sc in ("Params", "Locals"):
+                for n, v in e._store(fr, sc).items():
+                    out[(sc, fr.file.name, fr.seq.name, n)] = format_value(v)
+        for fname, d in e.file_globals.items():
+            for n, v in d.items():
+                out[("FileVars", fname, None, n)] = format_value(v)
+        for n, v in e.bench_vars.items():
+            out[("BenchVars", None, None, n)] = format_value(v)
+        return out
+
+    def _watch_sync(self):
+        """Before the run goes on from a pause: what the operator changed in the pause (a value
+        typed in Variables, a console line, rows run with Ctrl+R) is the new starting point, and
+        what is red at the next pause is what changed from here."""
+        if self.engine.frames and not self.worker.busy:
+            self.engine.check_watches(self._watch_breaks())
+            self.watch_hit = ""
+            self._vars_shown = self._vars_now()
+
+    def _var_red(self, key, text):
+        prev = self._vars_shown.get(key)
+        return prev is not None and prev != text
+
+    def _run_tabs(self, running):
+        """During a run the left tabs are Call stack | Sequences (the Steps to insert are of no use);
+        at the end the tab that was open comes back."""
+        lt = self.left_tabs
+        if running:
+            self._left_before = lt.currentWidget()
+            lt.setTabVisible(lt.indexOf(self.stack_tab), True)
+            lt.setTabVisible(lt.indexOf(self.steps_tab), False)
+            lt.setCurrentWidget(self.stack_tab)
+        else:
+            lt.setTabVisible(lt.indexOf(self.steps_tab), True)
+            lt.setTabVisible(lt.indexOf(self.stack_tab), False)
+            before = getattr(self, "_left_before", None)
+            lt.setCurrentWidget(before if before in (self.seq_tab, self.steps_tab) else self.seq_tab)
+
     def on_stack_selected(self):
         if self._building or self.mode == "idle":
             return
@@ -4621,6 +5009,7 @@ class EditorWindow(QMainWindow):
         if self.mode == "running":
             self.pause()
         elif self.mode == "paused":
+            self._watch_sync()
             self.mode = "running"
             self.view_frame = None
             self.refresh_vars()
@@ -4642,6 +5031,7 @@ class EditorWindow(QMainWindow):
         if self.mode != "paused" or self.worker.busy or not self.engine.frames:
             return
         self.step_until = lambda frames: left(frames) and frames[-1].step.type not in self.NO_STOP
+        self._watch_sync()
         self.mode = "running"
         self.view_frame = None
         self.update_mode_ui()
@@ -4664,12 +5054,95 @@ class EditorWindow(QMainWindow):
         fr = self.engine.frames[-1]
         self._step(lambda frames: not any(f is fr for f in frames))
 
+    def run_selected(self):
+        """Ctrl+R. Idle: a run of the selected steps. Paused: the selected rows of the paused
+        sequence run in the context of the run (its variables, its loop values); then the run is
+        paused again where it was. Whole blocks only; breakpoints do not stop them. Their results
+        and messages are recorded (Interactive), not counted in the UUT outcome."""
+        if self.mode == "idle":
+            self.start_run("sel")
+            return
+        e = self.engine
+        if self.mode != "paused" or self.worker.busy or not e.frames or e.inter is not None:
+            return
+        fr = e.frames[-1]
+        if self.view_frame is not None or (self.kind_of(fr.file), fr.seq.name) != self.cur:
+            self.log(f"Run selected: only steps of {fr.seq.name}, where the run is paused", "warn")
+            return
+        if e.in_step:
+            self.log("Run selected: the run is inside a Wait: go to the next step first", "warn")
+            return
+        units = self.selected_units()
+        if not units:
+            self.log("Run selected: no step selected", "warn")
+            return
+        if len(units) > 1:
+            self.log("Run selected: steps must be in the same group", "warn")
+            return
+        g, idx = next(iter(units.items()))
+        subset = [self.cur_seq.groups[g][i] for i in idx]
+        blk = analyze_blocks(subset).errors
+        if blk:
+            self.log("Run selected: unbalanced blocks (" + "; ".join(blk.values()) + ")", "error")
+            return
+        ids = {x.id for x in subset}
+        issues = [i for i in self.issues if i.step_id in ids]
+        if issues:
+            self.log(f"Run selected: {len(issues)} validation errors", "error")
+            self.show_issues()
+            return
+        self.log(f"Run selected while paused: {len(subset)} step(s) of {fr.seq.name}", "call")
+        self._watch_sync()
+        e.run_interactive(g, subset)
+        self.mode = "running"
+        self.step_until = None
+        self.view_frame = None
+        self.update_mode_ui()
+        self.timer.start()
+
+    def set_next_here(self):
+        """Ctrl+Shift+F10, in pause: the run goes on from the selected row. Nothing runs; the
+        rows in between are not executed. Same sequence, same group, same block."""
+        e = self.engine
+        if self.mode != "paused" or self.worker.busy or not e.frames or e.inter is not None:
+            return
+        fr = e.frames[-1]
+        sel = self.selected_steps()
+        if self.view_frame is not None or (self.kind_of(fr.file), fr.seq.name) != self.cur or len(sel) != 1:
+            self.log(f"Next step here: select one step of {fr.seq.name}, where the run is paused", "warn")
+            return
+        g, i, s = sel[0]
+        why = e.jump_refusal(g, i)
+        if why:
+            self.log(f"Next step here: {why}", "warn")
+            return
+        self.log(f"Next step here: {fr.step.name} → {s.name}", "warn")
+        e.set_next(i)
+
+        def moved(_, err):
+            if err is not None:
+                self._engine_crashed(err)
+            elif e.finished:
+                self.finish_run()
+            elif self.mode == "paused":
+                self._show_paused()
+        self.worker.submit(e.advance, moved, "next step")
+
     def stop_run(self):
         """Stop (then Abort). In the worker, after the step in progress: a step waiting for an
-        instrument ends with the instrument's timeout."""
+        instrument ends with the instrument's timeout. A Python function is ended at once."""
         if self.mode == "idle":
             return
-        if self.worker.executing:
+        again = self.engine.terminating
+        self.step_until = None              # a Stop ends a step over: the Cleanup runs to its end
+        if self.engine.python.stop():
+            self.log("Stop: the function of the Python step in progress is ended", "warn")
+            if not again:                   # the engine stops the run by itself: Cleanup, then the end
+                self.mode = "running"
+                self.update_mode_ui()
+                self.timer.start()          # (it was stopped, if the run was going to pause)
+                return
+        elif self.worker.executing:
             self.log(f"Stop: after the step in progress ({self.worker.current})", "warn")
 
         def done(_, err):
@@ -4691,8 +5164,8 @@ class EditorWindow(QMainWindow):
         self.mode = "idle"
         self.step_until = None
         self.view_frame = None
-        out = self.engine.outcome or "Completed"
-        good = out.startswith(("Completed", "Passed"))
+        out = self.engine.outcome
+        good = out.startswith("Passed")
         self.log(f"══ Run finished: {out}", "db" if good else "error")
         self.show_banner()
         self.run_report()
@@ -4706,7 +5179,7 @@ class EditorWindow(QMainWindow):
                 path = state.save(self.ws)
                 self.log("Kept for the next run: " + ", ".join(self.engine.kept) + f"  (saved in {path})", "db")
             except OSError as e:
-                self.log(f"Station state not saved: {e}", "error")
+                self.log(f"Kept values not saved: {e}", "error")
         diary = self.write_diary()
         if self.engine.recorder is not None:
             self.log(f"Run #{self.engine.run_id} written to the results database ({db.DB_PATH})"
@@ -4718,6 +5191,7 @@ class EditorWindow(QMainWindow):
         self.update_stack()
         self.update_highlight()
         self.update_run_banner()
+        self._run_tabs(False)
         self.refresh_vars()
         self.refresh_props()
         self._building = True
@@ -4738,13 +5212,42 @@ def main():
     prefs = gui_prefs.load()
     theme = prefs.get("theme") if prefs.get("theme") in ("dark", "light") else "dark"
     apply_theme(app, theme)
-    w = EditorWindow(theme)
+    try:
+        ws, paths, note = load_files(sys.argv[1] if len(sys.argv) > 1 else None, prefs.get("last_file"))
+    except files.FilesError as e:
+        QMessageBox.critical(None, "TCSeq", f"The bench cannot be loaded:\n{e}")
+        sys.exit(1)
+    w = EditorWindow(theme, ws, paths)
+    if note:
+        w.log(note, "warn")
     geo = prefs.get("geometry")
     if not (isinstance(geo, str) and w.restoreGeometry(QByteArray.fromHex(geo.encode()))):
         fit_to_screen(app, w)
     w.show()
     w.apply_view_prefs(prefs)           # after show: panel sizes on the window at its size
     sys.exit(app.exec())
+
+
+def load_files(path=None, last=None):
+    """(workspace, paths, note): the bench and the flow from their folder, and the test sequence file asked
+    for (path: an error if it cannot be read), else the last one used, else a new one (note says
+    why when the last one could not be opened)."""
+    flow, flow_path, bench, bench_path = files.load_bench()
+    note = ""
+    client = None
+    if path:
+        client = files.load_seq(path)
+        files.check_place(path, flow_path)
+    elif isinstance(last, str) and last:
+        try:
+            files.check_place(last, flow_path)
+            client, path = files.load_seq(last), last
+        except files.FilesError as e:
+            note = f"The last file used cannot be opened: {e}"
+    if client is None:
+        client, path = files.new_seq(), None
+    ws = Workspace(client, flow, bench)
+    return ws, {"client": path, "flow": flow_path, "bench": bench_path}, note
 
 
 def fit_to_screen(app, w):

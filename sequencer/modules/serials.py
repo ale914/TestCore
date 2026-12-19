@@ -1,4 +1,4 @@
-"""Station logic used by the UUT flow (default.tcflow). Edit freely."""
+"""Serial numbers, used by the flow (bench/flow.tcseq). Edit freely."""
 
 import re
 

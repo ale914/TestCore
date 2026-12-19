@@ -1,0 +1,1021 @@
+{
+  "format": "tcseq/0.1",
+  "name": "rf_char.tcseq",
+  "kind": "client",
+  "entry": "",
+  "globals": [
+    {
+      "name": "target_power",
+      "type": "Number",
+      "value": 30.0
+    },
+    {
+      "name": "start_power",
+      "type": "Number",
+      "value": -20.0
+    },
+    {
+      "name": "max_steps",
+      "type": "Number",
+      "value": 25.0
+    },
+    {
+      "name": "i_max",
+      "type": "Number",
+      "value": 3.0
+    }
+  ],
+  "sequences": [
+    {
+      "name": "Entry",
+      "description": "PA characterization over a frequency list: ramp to target power, then measure.",
+      "params": [
+        {
+          "name": "serial",
+          "type": "String",
+          "value": "",
+          "direction": "in",
+          "required": true,
+          "description": "UUT serial number"
+        }
+      ],
+      "locals": [
+        {
+          "name": "f",
+          "type": "Number",
+          "value": 0.0
+        },
+        {
+          "name": "p_out",
+          "type": "Number",
+          "value": 0.0
+        },
+        {
+          "name": "idd",
+          "type": "Number",
+          "value": 0.0
+        }
+      ],
+      "steps": {
+        "Setup": [
+          {
+            "id": "ef709ae4",
+            "type": "Write",
+            "name": "VSG output OFF",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "OUTPUT",
+              "value": "\"OFF\""
+            }
+          },
+          {
+            "id": "1bfb744d",
+            "type": "Write",
+            "name": "W-CDMA modulation",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "MOD_TYPE",
+              "value": "\"W-CDMA\""
+            }
+          },
+          {
+            "id": "8a0b61d4",
+            "type": "Write",
+            "name": "PSU 28 V",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "psu1",
+              "resource": "VOLTAGE",
+              "value": "28"
+            }
+          },
+          {
+            "id": "5ff50a86",
+            "type": "Write",
+            "name": "PSU ON",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "psu1",
+              "resource": "OUTPUT",
+              "value": "\"ON\""
+            }
+          },
+          {
+            "id": "0a3015f0",
+            "type": "Test",
+            "name": "Supply voltage",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "vdd",
+              "instrument": "psu1",
+              "mode": "Resource",
+              "resource": "VOLTAGE",
+              "command": "",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "V",
+              "comp": "EQ",
+              "low": "",
+              "high": "",
+              "nominal": "28",
+              "tol": "0.5",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "79c079bf",
+            "type": "Test",
+            "name": "SA identity",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "sa_idn",
+              "instrument": "sa",
+              "mode": "Raw",
+              "resource": "",
+              "command": "*IDN?",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "",
+              "comp": "STARTS",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"FAKE\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "d7a4a678",
+            "type": "Command",
+            "name": "Overcurrent guard",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "line": "IWATCH psu1 CURRENT 100 MAX={FileVars.i_max} DO \"ISAFE vsg\"",
+              "target": ""
+            }
+          }
+        ],
+        "Main": [
+          {
+            "id": "86e48a28",
+            "type": "Comment",
+            "name": "Frequency sweep: ramp to target power, then run the tests",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "details": "below target the tests are not run"
+            }
+          },
+          {
+            "id": "5fec6ebe",
+            "type": "Log",
+            "name": "Start",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "UUT {Params.serial}: {len(read_list('freqs.txt'))} frequencies"
+            }
+          },
+          {
+            "id": "58db56d5",
+            "type": "ForEach",
+            "name": "For each frequency",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "var": "Locals.f",
+              "items": "read_list(\"freqs.txt\")"
+            }
+          },
+          {
+            "id": "c95a6e63",
+            "type": "Write",
+            "name": "Set frequency",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "FREQ",
+              "value": "Locals.f"
+            }
+          },
+          {
+            "id": "76313a8a",
+            "type": "Sub Sequence",
+            "name": "Ramp to target",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "sequence": "Ramp",
+              "params": {
+                "target": "FileVars.target_power",
+                "p_reached": "Locals.p_out"
+              }
+            }
+          },
+          {
+            "id": "b7d953f0",
+            "type": "If",
+            "name": "Target reached?",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "cond": "not TC.tripped and Locals.p_out >= FileVars.target_power"
+            }
+          },
+          {
+            "id": "f30df2e3",
+            "type": "Test",
+            "name": "ACPR",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "acpr",
+              "instrument": "sa",
+              "mode": "Raw",
+              "resource": "",
+              "command": ":CALC:ACPR:RES?",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "dBc",
+              "comp": "LE",
+              "low": "",
+              "high": "-40",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "10282ec8",
+            "type": "Test",
+            "name": "ACPR channels",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "acpr_ch",
+              "instrument": "sa",
+              "mode": "Raw",
+              "resource": "",
+              "command": ":CALC:ACPR:ALL?",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "dBc",
+              "comp": "LE",
+              "low": "",
+              "high": "-38",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "557b46d1",
+            "type": "Test",
+            "name": "OBW",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "obw",
+              "instrument": "sa",
+              "mode": "Raw",
+              "resource": "",
+              "command": ":CALC:OBW:RES?",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "Hz",
+              "comp": "LOG",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "2e8e742f",
+            "type": "Test",
+            "name": "EVM",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "evm",
+              "instrument": "sa",
+              "mode": "Raw",
+              "resource": "",
+              "command": ":CALC:EVM:RES?",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "%",
+              "comp": "LE",
+              "low": "",
+              "high": "2.5",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "c4420b17",
+            "type": "Test",
+            "name": "Pk-Pk",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "pk2pk",
+              "instrument": "osc1",
+              "mode": "Raw",
+              "resource": "",
+              "command": ":MEASURE:PK2PK? CH1",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "V",
+              "comp": "GELE",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "485df4d4",
+            "type": "Test",
+            "name": "Output power",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "p_out",
+              "instrument": "pm2",
+              "mode": "Resource",
+              "resource": "POWER",
+              "command": "",
+              "expr": "",
+              "corr": "pm2_out",
+              "corr_at": "Locals.f",
+              "unit": "dBm",
+              "comp": "GE",
+              "low": "FileVars.target_power - 1",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "10ceb636",
+            "type": "Test",
+            "name": "Drain current",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "idd",
+              "instrument": "psu1",
+              "mode": "Resource",
+              "resource": "CURRENT",
+              "command": "",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "A",
+              "comp": "LE",
+              "low": "",
+              "high": "3",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": "Locals.idd"
+            }
+          },
+          {
+            "id": "84fc58d8",
+            "type": "Test",
+            "name": "Drain voltage at the UUT",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "vdd_uut",
+              "instrument": "psu1",
+              "mode": "Resource",
+              "resource": "VOLTAGE",
+              "command": "",
+              "expr": "",
+              "corr": "vdd_cable",
+              "corr_at": "Locals.idd",
+              "unit": "V",
+              "comp": "LOG",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "78ffcbd0",
+            "type": "Test",
+            "name": "UUT temperature",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "temp",
+              "instrument": "temp1",
+              "mode": "Resource",
+              "resource": "TEMP",
+              "command": "",
+              "expr": "",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "°C",
+              "comp": "LT",
+              "low": "",
+              "high": "BenchVars.max_temp",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "e42b05cd",
+            "type": "Else",
+            "name": "Else",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          },
+          {
+            "id": "e95f39cc",
+            "type": "Log",
+            "name": "Target not reached",
+            "props": {
+              "precondition": "not TC.tripped",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "Target not reached at {Locals.f/1e6} MHz (pm1 = {round(Locals.p_out, 2)} dBm)"
+            }
+          },
+          {
+            "id": "74bd4a77",
+            "type": "End",
+            "name": "End",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          },
+          {
+            "id": "edcf47e7",
+            "type": "Test",
+            "name": "No overcurrent",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "overcurrent_ok",
+              "instrument": "",
+              "mode": "Expression",
+              "resource": "",
+              "command": "",
+              "expr": "not TC.tripped",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "",
+              "comp": "TRUE",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "7635a5c8",
+            "type": "If",
+            "name": "Overcurrent?",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "cond": "TC.tripped"
+            }
+          },
+          {
+            "id": "45819b5c",
+            "type": "Log",
+            "name": "Overcurrent",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "Overcurrent at {Locals.f/1e6} MHz: {TC.trip} → next frequency"
+            }
+          },
+          {
+            "id": "98b67369",
+            "type": "Command",
+            "name": "Confirm the trip",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "line": "BCLEAR",
+              "target": ""
+            }
+          },
+          {
+            "id": "87dfca96",
+            "type": "End",
+            "name": "End",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          },
+          {
+            "id": "6c8b483a",
+            "type": "Write",
+            "name": "VSG OFF",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "OUTPUT",
+              "value": "\"OFF\""
+            }
+          },
+          {
+            "id": "03beb5ea",
+            "type": "Write",
+            "name": "VSG -80 dBm",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "POWER",
+              "value": "-80"
+            }
+          },
+          {
+            "id": "d0433965",
+            "type": "End",
+            "name": "End",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          }
+        ],
+        "Cleanup": [
+          {
+            "id": "ea163c65",
+            "type": "Write",
+            "name": "VSG output OFF",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "OUTPUT",
+              "value": "\"OFF\""
+            }
+          },
+          {
+            "id": "2e02fa06",
+            "type": "Write",
+            "name": "VSG -80 dBm",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "POWER",
+              "value": "-80"
+            }
+          },
+          {
+            "id": "af73924e",
+            "type": "Write",
+            "name": "PSU OFF",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "psu1",
+              "resource": "OUTPUT",
+              "value": "\"OFF\""
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Ramp",
+      "description": "Closed-loop ramp: raise VSG power until pm1 ≥ target.",
+      "params": [
+        {
+          "name": "target",
+          "type": "Number",
+          "value": 30.0,
+          "direction": "in",
+          "required": false,
+          "description": "Target output power at pm1 [dBm]"
+        },
+        {
+          "name": "p_reached",
+          "type": "Number",
+          "value": 0.0,
+          "direction": "out",
+          "required": false,
+          "description": "Power actually reached at the end of the ramp [dBm]"
+        }
+      ],
+      "locals": [
+        {
+          "name": "pset",
+          "type": "Number",
+          "value": 0.0
+        },
+        {
+          "name": "p",
+          "type": "Number",
+          "value": 0.0
+        },
+        {
+          "name": "n",
+          "type": "Number",
+          "value": 0.0
+        }
+      ],
+      "steps": {
+        "Setup": [],
+        "Main": [
+          {
+            "id": "ab6d942f",
+            "type": "Assign",
+            "name": "Initial power",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "target": "Locals.pset",
+              "expr": "FileVars.start_power"
+            }
+          },
+          {
+            "id": "b24c264d",
+            "type": "Assign",
+            "name": "Reset counter",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "target": "Locals.n",
+              "expr": "0"
+            }
+          },
+          {
+            "id": "60726f35",
+            "type": "Write",
+            "name": "Set power",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "POWER",
+              "value": "Locals.pset"
+            }
+          },
+          {
+            "id": "7f0f8d2f",
+            "type": "Write",
+            "name": "VSG ON",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "OUTPUT",
+              "value": "\"ON\""
+            }
+          },
+          {
+            "id": "5eeb9ccd",
+            "type": "Read",
+            "name": "Read pm1",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "pm1",
+              "resource": "POWER",
+              "corr": "none",
+              "corr_at": "",
+              "target": "Locals.p"
+            }
+          },
+          {
+            "id": "9e262491",
+            "type": "While",
+            "name": "While below target",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "cond": "Locals.p < Params.target and Locals.n < FileVars.max_steps and not TC.tripped"
+            }
+          },
+          {
+            "id": "3acaad6a",
+            "type": "Python",
+            "name": "Compute step",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "module": "rf_utils",
+              "function": "ramp_step",
+              "inputs": {
+                "target": "Params.target",
+                "measured": "Locals.p",
+                "current": "Locals.pset"
+              },
+              "outputs": {
+                "next": "Locals.pset"
+              }
+            }
+          },
+          {
+            "id": "dac9c600",
+            "type": "Write",
+            "name": "Set power",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "vsg",
+              "resource": "POWER",
+              "value": "Locals.pset"
+            }
+          },
+          {
+            "id": "5c910fea",
+            "type": "Read",
+            "name": "Read pm1",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "instrument": "pm1",
+              "resource": "POWER",
+              "corr": "none",
+              "corr_at": "",
+              "target": "Locals.p"
+            }
+          },
+          {
+            "id": "722e17ff",
+            "type": "Assign",
+            "name": "Count steps",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "target": "Locals.n",
+              "expr": "Locals.n + 1"
+            }
+          },
+          {
+            "id": "64317d38",
+            "type": "End",
+            "name": "End",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10"
+            }
+          },
+          {
+            "id": "1f009539",
+            "type": "Test",
+            "name": "No overshoot",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "result": "ramp_overshoot_ok",
+              "instrument": "",
+              "mode": "Expression",
+              "resource": "",
+              "command": "",
+              "expr": "Locals.p <= Params.target + 3",
+              "corr": "none",
+              "corr_at": "",
+              "unit": "",
+              "comp": "TRUE",
+              "low": "",
+              "high": "",
+              "nominal": "",
+              "tol": "",
+              "expected": "\"\"",
+              "ignore_case": false,
+              "target": ""
+            }
+          },
+          {
+            "id": "099ebbdc",
+            "type": "Assign",
+            "name": "Return power",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "target": "Params.p_reached",
+              "expr": "Locals.p"
+            }
+          },
+          {
+            "id": "75c85582",
+            "type": "Log",
+            "name": "Ramp result",
+            "props": {
+              "precondition": "",
+              "on_error": "Stop",
+              "comment": "",
+              "loop": "None",
+              "loop_count": "10",
+              "text": "Ramp: {Locals.n} steps, pm1 = {round(Locals.p, 2)} dBm"
+            }
+          }
+        ],
+        "Cleanup": []
+      }
+    }
+  ]
+}

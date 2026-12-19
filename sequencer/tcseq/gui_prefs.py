@@ -1,8 +1,8 @@
 """View choices of the GUI, kept between sessions: theme, animation speed, Diagnostics, window
 position and size, panel sizes, tabs shown, column widths, sections collapsed.
 
-They belong to the GUI, not to the station or the sequences: a file of their own, separate from
-the station state (state.py) and from the sequence files. Written when the window closes, read when
+They belong to the GUI, not to the bench or the sequences: a file of their own, separate from
+the kept values (state.py) and from the sequence files. Written when the window closes, read when
 it opens. A missing or unreadable file means the defaults; writing it never raises.
 
 Location: TCSEQ_GUI, otherwise state/gui.json next to the program.

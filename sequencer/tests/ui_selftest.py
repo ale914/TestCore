@@ -6,7 +6,7 @@ demo sequence, and saves screenshots for visual inspection.
 
     .venv\\Scripts\\python tests\\ui_selftest.py            # offscreen
     .venv\\Scripts\\python tests\\ui_selftest.py --show     # visible window
-    options: --out DIR (default test_output)  --keep (leave window open at the end)
+    options: --only s_files s_stop (those scenarios)  --out DIR (default test_output)  --keep (leave window open at the end)
 
 Exit code 0 when every check passes.
 """
@@ -14,6 +14,7 @@ Exit code 0 when every check passes.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sys
 import time
@@ -25,6 +26,7 @@ sys.path.insert(0, ROOT)
 ap = argparse.ArgumentParser()
 ap.add_argument("--show", action="store_true", help="show the window instead of running offscreen")
 ap.add_argument("--keep", action="store_true", help="keep the window open at the end (with --show)")
+ap.add_argument("--only", nargs="*", help="run only these scenarios, e.g. s_python_process")
 ap.add_argument("--out", default=os.path.join(ROOT, "test_output"))
 ARGS = ap.parse_args()
 
@@ -41,11 +43,18 @@ shutil.rmtree(MOD_DIR, ignore_errors=True)
 shutil.copytree(os.path.join(ROOT, "modules"), MOD_DIR,
                 ignore=shutil.ignore_patterns("__pycache__"))
 os.environ["TCSEQ_MODULES"] = MOD_DIR
-# station state (kept values): a fresh file for every self-test run
-STATE_FILE = os.path.join(ARGS.out, "station_state.json")
+# kept values: a fresh file for every self-test run
+STATE_FILE = os.path.join(ARGS.out, "kept_values.json")
 if os.path.exists(STATE_FILE):
     os.remove(STATE_FILE)
 os.environ["TCSEQ_STATE"] = STATE_FILE
+# bench and test sequence folders: the demo written fresh, never the user's files
+BENCH_DIR = os.path.join(ARGS.out, "bench")
+SEQ_DIR = os.path.join(ARGS.out, "sequences")
+for _d in (BENCH_DIR, SEQ_DIR):
+    shutil.rmtree(_d, ignore_errors=True)
+os.environ["TCSEQ_BENCH"] = BENCH_DIR
+os.environ["TCSEQ_SEQUENCES"] = SEQ_DIR
 # view preferences of the GUI: a fresh file, never the user's
 GUI_FILE = os.path.join(ARGS.out, "gui.json")
 if os.path.exists(GUI_FILE):
@@ -77,6 +86,8 @@ app.setStyle("Fusion")
 app.setFont(QFont("Segoe UI", 9))
 
 from tcseq import ui                                                     # noqa: E402
+from tcseq import files                                                  # noqa: E402
+from tcseq.demo import make_workspace                                    # noqa: E402
 from tcseq.model import GROUPS                                           # noqa: E402
 from tcseq import pymod                                                  # noqa: E402
 from tcseq.model import read_list                                        # noqa: E402
@@ -269,11 +280,11 @@ def s_product(w):
     check("Diagnostics off by default: no trace tab, no console",
           not w.diagnostics and not w.side_tabs.isTabVisible(w.side_tabs.indexOf(w.trace_tab))
           and not w.console.isVisible())
-    check("speed: no slider, Execute › Animation speed, Full speed by default",
+    check("speed: no slider, Run › Animation speed, Full speed by default",
           not hasattr(w, "speed") and w.speed_idx == len(ui.SPEEDS) - 1
           and [a.text() for a in w.speed_group.actions() if a.isChecked()] == ["Full speed"])
     tabs = [w.side_tabs.tabText(i) for i in range(w.side_tabs.count())]
-    check("tab names", tabs[:4] == ["Output", "Results", "Messages", "Instruments"], str(tabs))
+    check("tab names", tabs[:4] == ["Output", "Results", "Log", "Instruments"], str(tabs))
     cats = [t for t, _ in ui.STEP_CATALOG]
     check("step catalog without TC prefixes", cats[:2] == ["Instruments", "Bench session"]
           and ui.STEP_CATALOG[0][1] == ["Write", "Read", "Raw", "Test"]
@@ -296,11 +307,11 @@ def s_product(w):
                                           for lab in body.findChildren(QLabel)))
     tog = body.findChild(QToolButton, "exec_toggle")
     pre = [e for e in body.findChildren(QLineEdit) if e.placeholderText() == "(always)"][0]
-    check("Execution collapsed when all defaults", tog is not None and not tog.isChecked()
+    check("Options collapsed when all defaults", tog is not None and not tog.isChecked()
           and not pre.isVisible(), tog.text() if tog else "none")
     tog.click()
     wait()
-    check("Execution expands on click", pre.isVisible())
+    check("Options expands on click", pre.isVisible())
     shot(w, "00_props_measure")
     tog.click()
     wait()
@@ -328,11 +339,11 @@ def s_product(w):
     m = w.build_steps_menu()
     top = [a.text().split("\t")[0] for a in m.actions() if not a.isSeparator()]
     check("context menu grouped", top == ["Open Ramp", "Insert step", "Cut", "Copy", "Paste", "Duplicate",
-                                          "Delete", "Rename", "Run mode", "Run and debug", "View"], str(top))
+                                          "Delete", "Rename", "Run mode", "Run", "View"], str(top))
     ins = m.findChild(QMenu, "insert_menu")
     subs = [a.text() for a in ins.actions() if not a.isSeparator() and not a.text().startswith("Search")]
-    check("Insert step by category (client file: no UUT flow steps)",
-          subs == ["Instruments", "Bench session", "Flow", "Data", "Calls", "Misc"], str(subs))
+    check("Insert step by category (client file: no flow steps)",
+          subs == ["Instruments", "Bench session", "Loops and If", "Data", "Calls", "Misc"], str(subs))
     paste = [a for a in m.actions() if a.text().startswith("Paste")][0]
     check("Paste disabled with an empty clipboard", paste.isEnabled() == bool(w.clipboard))
     m.deleteLater()
@@ -398,7 +409,7 @@ def s_variables(w):
     m = w.build_vars_menu(-1)
     new = m.findChild(QMenu, "vars_new")
     check("empty area: only New variable", [a.text() for a in m.actions()] == ["New variable"]
-          and [a.text() for a in new.actions()] == ["Params · input", "Params · output", "Locals", "FileVars", "Bench"])
+          and [a.text() for a in new.actions()] == ["Params · input", "Params · output", "Locals", "FileVars", "BenchVars"])
     new.actions()[3].trigger()                          # New variable › File
     wait()
     QTest.keyClick(app.focusWidget(), Qt.Key_Return)    # accept the proposed name
@@ -409,9 +420,9 @@ def s_variables(w):
     r = [i for i, (sc, v) in enumerate(w.var_rows) if v is var][0]
     m = w.build_vars_menu(r)
     texts = [a.text().split("\t")[0] for a in m.actions() if not a.isSeparator()]
-    check("row menu: rename, type, keep, copy, delete", texts == ["New variable", f"FileVars.{var.name}", "Rename",
+    check("row menu: rename, type, keep, copy, break, delete", texts == ["New variable", f"FileVars.{var.name}", "Rename",
                                                                  "Type", "Keep between runs", "Copy reference",
-                                                                 "Delete"], str(texts))
+                                                                 "Break on change", "Delete"], str(texts))
     tm = [a for a in m.actions() if a.text() == "Type"][0]
     m.findChildren(QMenu)[1].actions()[1].trigger()     # Type › String
     wait()
@@ -445,19 +456,64 @@ def s_testcore(w):
     print("\n== TestCore: started by TCSeq, bench panel, Wait, another program on the bench")
     check("TCSeq started TestCore on its port", w.link.connected and w.link.started_here,
           w.link.where())
+    def expanded():
+        return [it.text(0) for it in map(w.bench_tree.topLevelItem, range(w.bench_tree.topLevelItemCount()))
+                if it.isExpanded()]
+    start = expanded()
+    w.bench_tree.topLevelItem(1).setExpanded(True)
+    w.refresh_bench()
+    check("Instruments: all collapsed at start, the one expanded by the user stays so",
+          start == [] and expanded() == [w.bench_tree.topLevelItem(1).text(0)], f"{start} {expanded()}")
+    w.bench_tree.topLevelItem(1).setExpanded(False)
     states = {w.bench_tree.topLevelItem(i).text(0): w.bench_tree.topLevelItem(i).text(1)
               for i in range(w.bench_tree.topLevelItemCount())}
     check("bench panel: every instrument OK (BINFO)", set(states.values()) == {"OK"}
           and len(states) == len(w.ws.bench.instruments), str(states))
     check("resources from TestCore (IRESOURCES)", "POWER" in w.ws.bench.instruments["pm1"]["resources"])
 
+    def reconnect():
+        acts = w.build_bench_menu("pm1").actions()
+        return acts[0] if len(acts) == 1 else None
+
+    def reconnected(n):
+        """What went to TestCore since trace entry n; pm1 is OK again and the bench is still ours."""
+        texts = [e["text"] for e in w.engine.trace[n:]]
+        return ("IRECONNECT pm1" in texts and "BRELEASE" not in texts and not any("IINIT" in t for t in texts)
+                and w.engine.holding and w.engine.inst_state["pm1"][0] == "OK"), texts
+    check("right click on an instrument: only Reconnect, off when the instrument is OK",
+          reconnect() is not None and reconnect().text() == "Reconnect pm1" and not reconnect().isEnabled())
+    w.engine.inst_state["pm1"] = ("FAULT", "no answer")
     n = len(w.engine.trace)
-    w._bench_command(["IRECONNECT", "pm1"])
+    check("FAULT with no run: Reconnect is on", reconnect().isEnabled())
+    reconnect().trigger()
     settle(w)
-    texts = [e["text"] for e in w.engine.trace[n:]]
-    check("Reconnect with the bench free: BTAKE, IRECONNECT, BRELEASE",
-          [t for t in texts if t in ("BTAKE", "IRECONNECT pm1", "BRELEASE")]
-          == ["BTAKE", "IRECONNECT pm1", "BRELEASE"], str(texts))
+    ok, texts = reconnected(n)
+    check("no run: that instrument only, nothing is reset (no BRELEASE), the Output says the bench is kept",
+          ok and "BTAKE" in texts and any("stays taken by TCSeq" in x[1] for x in w.log_entries[-4:]), str(texts))
+    held = ui.Sequence("Held")
+    held.groups["Main"].append(ui.Step.make("Log", "Here", text="x"))
+    held.groups["Main"][0].breakpoint = True
+    w.ws.client.sequences.append(held)
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+    select_seq(w, "client", "Held")
+    w.a_run_seq.trigger()
+    wait_until(lambda: w.mode == "paused" and not w.worker.busy, 10)
+    w.engine.inst_state["pm1"] = ("FAULT", "no answer")
+    n = len(w.engine.trace)
+    check("FAULT in a pause: Reconnect is on", reconnect().isEnabled())
+    reconnect().trigger()
+    settle(w)
+    ok, texts = reconnected(n)
+    check("in a pause: that instrument only, the bench is not taken again", ok and "BTAKE" not in texts, str(texts))
+    w.toggle_pause()
+    run_and_wait(w)
+    check("the run after a Reconnect works, and its end frees the bench", w.engine.outcome == "Passed"
+          and w.link.binfo()["owner"] is None and not w.engine.holding, w.engine.outcome)
+    w.ws.client.sequences.remove(held)
+    select_seq(w, "client", "Entry")
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
 
     seq = ui.Sequence("WaitOnly")
     wait_step = ui.Step.make("Wait", "Settle", seconds="0.6")
@@ -670,7 +726,7 @@ def s_new_sequence(w):
     type_into(w, "Unit", "dBm")
     type_into(w, "Low limit", "-100")
     type_into(w, "High limit", "100")
-    type_into(w, "Also store in", "Locals.p")
+    type_into(w, "Store in", "Locals.p")
     st = insert_via_catalog(w, "Test")
     type_into(w, "Name", "Power tight")
     type_into(w, "Instrument", "pm1")
@@ -696,10 +752,10 @@ def s_new_sequence(w):
     check("value column: only the value (no unit, no arrows)", is_number(it1.text(ui.C_VAL)), it1.text(ui.C_VAL))
     check("6 DB rows (3 iterations × 2)", w.results.rowCount() == 6,
           f"{w.results.rowCount()}: " + str([(r['name'], r['ctx']) for r in w.engine.results]))
-    # "Also store in" → visible after the run in the Variables "Last run" column
+    # "Store in" → visible after the run in the Variables "Last run" column
     row = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "Locals" and v.name == "p"][0]
     last = w.vars.item(row, 5).text()
-    check("Also store in: Locals.p shows the last measured value",
+    check("Store in: Locals.p shows the last measured value",
           last != "" and it1.text(ui.C_VAL).startswith(last), f"last run '{last}' vs '{it1.text(ui.C_VAL)}'")
     shot(w, "03_new_sequence_done")
 
@@ -717,7 +773,7 @@ def select_seq(w, kind, name):
 
 
 def s_debug_demo(w):
-    print("\n== breakpoint + step over a Sub Sequence (demo, F5 with UUT flow)")
+    print("\n== breakpoint + step over a Sub Sequence (demo, F5 with flow)")
     select_seq(w, "client", "Entry")
     check("Entry displayed", w.cur == ("client", "Entry"), str(w.cur))
     s_call, it_call = find_item(w, "Ramp to target")
@@ -766,6 +822,8 @@ def s_debug_demo(w):
                         and w.engine.frames[-1].group == "Main" and w.engine.frames[-1].pc >= 6, 20)
     check("step over runs inside Ramp", inside)
     check("the grid follows the run into the call during step over", w.cur == ("client", "Ramp"), str(w.cur))
+    # the engine is ahead of the window: the banner is updated when the step in progress is done
+    wait_until(lambda: "While below target <b>" in w.run_banner.text(), 5)
     ban = w.run_banner.text()
     check("banner shows the sub sequence and its loop while running", "RUNNING" in ban
           and ">Ramp</u> ›" in ban and "While below target <b>" in ban, ban[-300:])
@@ -906,6 +964,178 @@ def s_stepping(w):
     w.refresh_seq_tree()
 
 
+def s_debug_paused(w):
+    print("\n== debugging in pause: conditional breakpoint, run selected rows, next step here")
+    S = ui.Step.make
+    seq = ui.Sequence("PausedDebug")
+    seq.locals = [ui.Variable("Locals", "i", "Number", 0.0), ui.Variable("Locals", "n", "Number", 0.0)]
+    count = S("Assign", "Count", target="Locals.n", expr="Locals.n + 1")
+    seq.groups["Main"] = [
+        S("Assign", "Reset", target="Locals.n", expr="0"),
+        S("For", "Loop A", var="Locals.i", start="1", stop="6", step="1"),
+        count,
+        S("End", "End"),
+        S("Assign", "Bump", target="Locals.n", expr="Locals.n + 100"),
+        S("Test", "Check", result="n", mode="Expression", expr="Locals.n", comp="GELE", low="0", high="10"),
+        S("Log", "Done", text="n={Locals.n}"),
+    ]
+    hold = ui.Sequence("PausedStop")
+    start = S("Log", "Start", text="start")
+    clean = S("Log", "Clean", text="clean")
+    after = S("Log", "After", text="after")
+    hold.groups["Main"] = [start, S("Wait", "Hold", seconds="3"), after]
+    hold.groups["Cleanup"] = [clean]
+    w.ws.client.sequences += [seq, hold]
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+    select_seq(w, "client", "PausedDebug")
+    count.breakpoint, count.bp_cond = True, "Locals.i == 3"
+    w.commit(refresh_steps=True)
+    it = find_item(w, "Count")[1]
+    check("a conditional breakpoint is marked in the gutter and says its condition",
+          it.data(ui.C_BP, ui.BP_ROLE) == 2 and "if Locals.i == 3" in it.toolTip(ui.C_BP),
+          it.toolTip(ui.C_BP))
+    d = ui.Step.from_dict(count.to_dict())
+    check("the condition is saved with the step", d.bp_cond == "Locals.i == 3")
+    count.bp_cond = "Locals.nope > 1"
+    w.revalidate()
+    check("a breakpoint condition is validated", any(i.field == "bp_cond" for i in w.issues))
+    count.bp_cond = "Locals.i == 3"
+    w.commit(refresh_steps=True)
+    w.var_breaks.clear()
+    check("a break condition with an unknown name is refused", w.set_var_break("Locals", "n", True, "> Locals.nope")
+          and not w.var_breaks)
+    check("a break condition that is not a comparison is refused", w.set_var_break("Locals", "n", True, "3")
+          and not w.var_breaks)
+    w.set_var_break("Locals", "n", True, "> 3")
+    r_n = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "Locals" and v.name == "n"][0]
+    check("the break is in the row of the variable: Break checked, When the condition",
+          w.vars.item(r_n, 7).checkState() == Qt.Checked and w.vars.item(r_n, 8).text() == "> 3"
+          and w._watch_breaks() == [{"id": f"Locals|{w.cur_file.name}|PausedDebug|n", "file": w.cur_file.name,
+                                     "seq": "PausedDebug", "expr": "Locals.n > 3", "brk": "true"}],
+          str(w._watch_breaks()))
+
+    def at():
+        fr = w.engine.frames[-1]
+        return f"{fr.seq.name}:{fr.step.name}"
+
+    def loc(k):
+        return w.engine.frames[0].locals[k]
+
+    def paused():
+        return wait_until(lambda: w.mode == "paused" and not w.worker.busy, 20)
+
+    left_before = w.left_tabs.currentWidget()
+    w.a_run_seq.trigger()
+    check("the conditional breakpoint stops only when its condition is true (i=3)",
+          paused() and at() == "PausedDebug:Count" and loc("i") == 3 and loc("n") == 2, f"{at()} i={loc('i')}")
+    check("the stop says why", any("Locals.i == 3 is true" in e[1] for e in w.log_entries[-5:]))
+    lt = w.left_tabs
+    check("during the run the left tabs are Call stack | Sequences",
+          lt.currentWidget() is w.stack_tab and lt.isTabVisible(lt.indexOf(w.seq_tab))
+          and not lt.isTabVisible(lt.indexOf(w.steps_tab)) and w.stack_list.count() == 1)
+    count.breakpoint = False
+    w.refresh_steps()
+    w.toggle_pause()
+    check("a break 'when true' stops after the step that made it true (not on End: on the next row)",
+          paused() and loc("n") == 4 and at() == "PausedDebug:Loop A" and loc("i") == 4
+          and any("Locals.n > 3 became true (after Count)" in e[1] for e in w.log_entries[-5:]),
+          f"{at()} n={loc('n')} {w.log_entries[-1][1]}")
+    r_n = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "Locals" and v.name == "n"][0]
+    r_i = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "Locals" and v.name == "i"][0]
+    check("the values changed since the last pause are red",
+          near(w.vars.item(r_n, 4).foreground().color(), ui.T["fail"])
+          and near(w.vars.item(r_i, 4).foreground().color(), ui.T["fail"]))
+    shot(w, "debug_watch")
+    w.vars.item(r_n, 8).setText("")             # typed in the cell: break on change
+    w.engine.frames[0].locals["n"] = 3          # typed in a pause: not a change of the run
+    w.toggle_pause()
+    check("a break on change stops after the next change, not on the value typed in the pause",
+          paused() and loc("n") == 4 and at() == "PausedDebug:Loop A" and loc("i") == 5
+          and any("Locals.n: 3 → 4 (after Count)" in e[1] for e in w.log_entries[-5:]),
+          f"{at()} n={loc('n')} {w.log_entries[-1][1]}")
+    r_n = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "Locals" and v.name == "n"][0]
+    w.vars.item(r_n, 7).setCheckState(Qt.Unchecked)
+    check("unchecked: no break, nothing kept", not w.var_breaks and not w._watch_breaks(), str(w.var_breaks))
+    w.step_over()
+    check("F10 on the For: Count (i=6)", paused() and at() == "PausedDebug:Count" and loc("i") == 6 and loc("n") == 4,
+          f"{at()} i={loc('i')} n={loc('n')}")
+    select_step(w, "Count")
+    w.a_run_sel.trigger()
+    check("run selected in pause: the selected row runs in the context of the run",
+          paused() and loc("n") == 5, f"n={loc('n')}")
+    check("then the run is paused again where it was", at() == "PausedDebug:Count" and loc("i") == 6
+          and "Loop A <b>6/6</b>" in w.run_banner.text(), at())
+    select_many(w, ["Bump", "Check"])
+    w.a_run_sel.trigger()
+    paused()
+    e = w.engine
+    rows = [r for r in e.results if r["step"] == "Check"]
+    check("a FAIL run in the pause is recorded, marked Interactive",
+          rows and rows[-1]["status"] == "FAIL" and rows[-1]["run_mode"] == "Interactive", str(rows[-1:]))
+    check("and it is not counted in the UUT outcome", e.uut["FAIL"] == 0 and e.uut["interactive"] == 2, str(e.uut))
+    check("back at the same row", at() == "PausedDebug:Count" and loc("n") == 105, f"{at()} n={loc('n')}")
+    check("the banner says what was run in the pause", "2 interactive" in w.run_banner.text())
+    w.step_over()
+    paused()
+    w.step_over()
+    check("F10 to the row after the loop", paused() and at() == "PausedDebug:Bump", at())
+    select_step(w, "Count")
+    w.a_next.trigger()
+    wait()
+    check("next step here: refused into another block", at() == "PausedDebug:Bump"
+          and "another block" in w.log_entries[-1][1], w.log_entries[-1][1])
+    select_step(w, "Reset")
+    w.a_run_sel.trigger()
+    check("run selected: Reset brings n back", paused() and loc("n") == 0, f"n={loc('n')}")
+    select_step(w, "Check")
+    w.a_next.trigger()
+    check("next step here: the run goes on from the selected row, nothing runs",
+          paused() and at() == "PausedDebug:Check" and loc("n") == 0, f"{at()} n={loc('n')}")
+    check("the jump is in the messages of the run", any(m["run_mode"] == "Interactive" and "next step" in m["text"]
+                                                     for m in e.messages))
+    w.toggle_pause()
+    check("the run ends: PASS, the FAIL run in the pause not counted",
+          run_and_wait(w) and w.mode == "idle" and e.uut_outcome() == "Passed" and e.uut["interactive"] == 4,
+          f"{e.outcome} {e.uut}")
+    check("the result banner says what was run in the pause", "4 interactive" in w.run_banner.text())
+    check("after the run the left tabs are back, on the tab that was open", lt.currentWidget() is left_before
+          and not lt.isTabVisible(lt.indexOf(w.stack_tab)) and lt.isTabVisible(lt.indexOf(w.steps_tab)))
+    w.set_var_break("Locals", "n", True, "= 0")
+    saved = w.view_prefs()["var_breaks"]
+    check("the breaks are saved with the view choices ('=' is '==')",
+          saved == [{"scope": "Locals", "file": w.cur_file.name, "seq": "PausedDebug", "name": "n",
+                     "on": True, "when": "== 0"}], str(saved))
+    w.var_breaks.clear()
+    w.apply_view_prefs({"var_breaks": saved + [{"scope": "Nope", "name": "x", "on": True, "when": ""},
+                                               {"scope": "BenchVars", "name": 3}]})
+    check("and applied again (wrong ones ignored)", list(w.var_breaks.values()) == [{"on": True, "when": "== 0"}],
+          str(w.var_breaks))
+    w.var_breaks.clear()
+    w.refresh_vars()
+
+    select_seq(w, "client", "PausedStop")
+    start.breakpoint = True
+    w.refresh_steps()
+    w.a_run_seq.trigger()
+    paused()
+    start.breakpoint = False
+    select_step(w, "Hold")
+    w.a_run_sel.trigger()
+    check("run selected: a Wait runs", wait_until(lambda: w.engine.in_step, 5) and w.engine.inter is not None)
+    check("while the rows run, stepping and next step are off", not w.a_over.isEnabled() and not w.a_next.isEnabled())
+    w.stop_run()
+    check("Stop during the selected rows: the run terminates and runs its Cleanup",
+          run_and_wait(w) and w.mode == "idle" and w.engine.outcome.startswith("Terminated")
+          and w.engine.step_result.get(clean.id, ("", ""))[1] == "Done"
+          and after.id not in w.engine.step_result, w.engine.outcome)
+    select_seq(w, "client", "Entry")
+    w.ws.client.sequences.remove(seq)
+    w.ws.client.sequences.remove(hold)
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+
+
 def s_view_prefs(w):
     print("\n== view preferences: saved in a GUI file, applied at the next start")
     from tcseq import gui_prefs
@@ -915,7 +1145,7 @@ def s_view_prefs(w):
     w.set_diagnostics(True)
     w.splitters["main"].setSizes([600, 360])
     w.side_tabs.setCurrentIndex(1)
-    w.left_tabs.setCurrentIndex(1)
+    w.left_tabs.setCurrentWidget(w.steps_tab)
     w.steps.header().resizeSection(ui.C_NAME, 333)
     w._vars_collapsed = {"bench"}
     saved = w.view_prefs()
@@ -924,14 +1154,14 @@ def s_view_prefs(w):
     w.set_diagnostics(False)
     w.splitters["main"].setSizes([800, 160])
     w.side_tabs.setCurrentIndex(0)
-    w.left_tabs.setCurrentIndex(0)
+    w.left_tabs.setCurrentWidget(w.seq_tab)
     w.steps.header().resizeSection(ui.C_NAME, 270)
     w._vars_collapsed = set()
     w.apply_view_prefs(gui_prefs.load(path))
     wait()
     check("speed, Diagnostics, tabs, column, collapsed sections come back",
           w.speed_idx == 3 and w.diagnostics and w.a_diag.isChecked() and w.side_tabs.currentIndex() == 1
-          and w.left_tabs.currentIndex() == 1 and w.steps.header().sectionSize(ui.C_NAME) == 333
+          and w.left_tabs.currentWidget() is w.steps_tab and w.steps.header().sectionSize(ui.C_NAME) == 333
           and w._vars_collapsed == {"bench"},
           f"{w.speed_idx} {w.diagnostics} {w.side_tabs.currentIndex()} {w.steps.header().sectionSize(ui.C_NAME)}")
     check("panel sizes come back", w.splitters["main"].sizes() == saved["splitters"]["main"],
@@ -947,7 +1177,7 @@ def s_view_prefs(w):
     w.set_speed(len(ui.SPEEDS) - 1)
     w.set_diagnostics(True)
     w.side_tabs.setCurrentIndex(0)
-    w.left_tabs.setCurrentIndex(0)
+    w.left_tabs.setCurrentWidget(w.seq_tab)
     w.steps.header().resizeSection(ui.C_NAME, 270)
     w.splitters["main"].setSizes([690, 270])
     w.refresh_vars()
@@ -970,8 +1200,8 @@ def s_trace(w):
 
     texts = [e["text"] for e in w.engine.trace]
     last = max(i for i, t in enumerate(texts) if t == "BTAKE")
-    check("trace: without the UUT flow the engine takes the bench, no IINIT",
-          "IINIT pm1" not in texts[last:] and "no UUT flow → the engine takes the bench" in texts)
+    check("trace: without the flow the engine takes the bench, no IINIT",
+          "IINIT pm1" not in texts[last:] and "no flow → the engine takes the bench" in texts)
     check("trace: IWRITE / IREAD / IRAW with replies",
           any(t.startswith("IWRITE vsg FREQ") for t in texts) and "IREAD pm1 POWER" in texts
           and any(t.startswith("IRAW sa :CALC:ACPR") for t in texts) and "+OK" in texts)
@@ -1251,7 +1481,7 @@ def select_step(w, name, group=None):
 
 
 def s_pm_features(w):
-    print("\n== UUT flow: station hooks, UUT result, step time, title bar")
+    print("\n== flow: bench hooks, UUT outcome, step time, title bar")
     w.clear_breakpoints()
     check("frameless window with integrated title bar",
           bool(w.windowFlags() & Qt.FramelessWindowHint) and w.titlebar.isVisible())
@@ -1273,29 +1503,32 @@ def s_pm_features(w):
     w.showNormal()
     wait()
     select_seq(w, "client", "Entry")
-    check("title bar shows file › sequence", w.titlebar.title.text() == "rf_char.tcseq › Entry",
+    check("title bar shows file › sequence", w.titlebar.title.text().replace(" *", "") == "rf_char.tcseq › Entry",
           w.titlebar.title.text())
     check("bench free before the run", w.link.binfo()["owner"] is None and not w.engine.holding)
     set_speed(w, len(ui.SPEEDS) - 1)
     last = [v for v in w.ws.flow.globals if v.name == "last_serial"][0]
-    next_serial = pymod.get_function("station_utils", "next_serial")
-    check("next_serial() comes from the user module modules/station_utils.py",
+    spec = importlib.util.spec_from_file_location("user_serials", os.path.join(MOD_DIR, "serials.py"))
+    user = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(user)
+    next_serial = user.next_serial
+    check("next_serial() comes from the user module modules/serials.py",
           "next_serial" not in ui.FUNCS if hasattr(ui, "FUNCS") else True)
     check("next_serial()",[next_serial(x) for x in ("", "SN-0041", "A7-B", "X")]
           == ["SN-0001", "SN-0042", "A8-B", "X1"])
     before = ui.start_value(last)
     declared = last.value
-    start_with_key(w, Qt.Key_F5, Qt.NoModifier, w.a_run_flow, "F5 (UUT flow)")
-    check("UUT flow run completes", wait_until(lambda: w.mode == "idle", 40), w.engine.outcome)
-    check("UUT result Passed, written by DB Close", w.engine.uut_status() == "Passed"
-          and w.engine.outcome == "Passed", f"{w.engine.uut_status()} / {w.engine.outcome}")
+    start_with_key(w, Qt.Key_F5, Qt.NoModifier, w.a_run_flow, "F5 (flow)")
+    check("flow run completes", wait_until(lambda: w.mode == "idle", 40), w.engine.outcome)
+    check("UUT outcome Passed, written by DB Close", w.engine.uut_outcome() == "Passed"
+          and w.engine.outcome == "Passed", f"{w.engine.uut_outcome()} / {w.engine.outcome}")
     check("result banner", w.run_banner.isVisible() and "PASSED" in w.run_banner.text(), w.run_banner.text()[:80])
     expect = next_serial(before)
     check("BeforeUUT proposes last serial + 1, kept in persistent FileVars.last_serial",
           w.engine.serial == expect and last.kept == expect and last.persistent,
           f"before={before!r} serial={w.engine.serial!r} kept={last.kept!r}")
-    check("kept value saved in the station state file, declared value unchanged",
-          json.load(open(STATE_FILE, encoding="utf-8"))["files"]["default.tcflow"]["last_serial"] == expect
+    check("kept value saved in the kept values file, declared value unchanged",
+          json.load(open(STATE_FILE, encoding="utf-8"))["files"]["flow.tcseq"]["last_serial"] == expect
           and last.value == declared, str(open(STATE_FILE, encoding="utf-8").read())[:200])
     select_seq(w, "flow", "BeforeUUT")
     r = [i for i, (sc, v) in enumerate(w.var_rows) if v is last][0]
@@ -1304,11 +1537,11 @@ def s_pm_features(w):
     shot(w, "18_persistent_serial")
     select_seq(w, "client", "Entry")
     texts = [(e["kind"], e["depth"], e["text"]) for e in w.engine.trace]
-    check("StationSetup takes the bench and inits from the UUT flow (not the engine)",
+    check("BenchSetup takes the bench and inits from the flow (not the engine)",
           any(k == "tx" and d >= 1 and t == "BTAKE" for k, d, t in texts)
           and any(k == "tx" and d >= 1 and t == "IINIT pm1" for k, d, t in texts)
-          and any(k == "call" and "StationSetup" in t for k, d, t in texts))
-    check("StationCleanup releases the bench", w.link.binfo()["owner"] is None
+          and any(k == "call" and "BenchSetup" in t for k, d, t in texts))
+    check("BenchCleanup releases the bench", w.link.binfo()["owner"] is None
           and any(k == "tx" and t == "BRELEASE" and d >= 1 for k, d, t in texts))
     s_call, it_call = find_item(w, "Ramp to target")
     s_fe, it_fe = find_item(w, "For each frequency")
@@ -1327,7 +1560,7 @@ def s_pm_features(w):
     w.commit(refresh_steps=True)
     w.a_run_flow.trigger()
     check("error with Stop: the run ends, Cleanup runs, bench released, UUT Error",
-          wait_until(lambda: w.mode == "idle", 40) and w.engine.uut_status() == "Error"
+          wait_until(lambda: w.mode == "idle", 40) and w.engine.uut_outcome() == "Error"
           and w.link.binfo()["owner"] is None
           and any("closed · Error" in e["text"] for e in w.engine.trace), w.engine.outcome)
     check("…and the measurements after it were not run", not any(
@@ -1339,9 +1572,9 @@ def s_pm_features(w):
     w.a_run_flow.trigger()
     check("error with Continue: step Error, the run goes on, UUT Error",
           wait_until(lambda: w.mode == "idle", 40)
-          and w.engine.step_result[s_bad.id][1] == "Error" and w.engine.uut_status() == "Error"
+          and w.engine.step_result[s_bad.id][1] == "Error" and w.engine.uut_outcome() == "Error"
           and any(r["name"] == "acpr" and r["run"] == w.engine.run_id for r in w.engine.results)
-          and "ERROR" in w.run_banner.text(), w.engine.uut_status())
+          and "ERROR" in w.run_banner.text(), w.engine.uut_outcome())
     shot(w, "16_error_continue")
     w.ws.client.seq("Entry").groups["Setup"].remove(s_bad)
     w.commit(refresh_steps=True)
@@ -1378,13 +1611,13 @@ def s_python_modules(w):
     select_seq(w, "flow", "BeforeUUT")
     st, it = select_step(w, "Propose serial")
     body = w.props_scroll.widget()
-    mc = [c for c in body.findChildren(QComboBox) if c.currentText() == "station_utils"]
+    mc = [c for c in body.findChildren(QComboBox) if c.currentText() == "serials"]
     check("module combo lists the files in modules/", bool(mc) and
-          {mc[0].itemText(i) for i in range(mc[0].count())} >= {"rf_utils", "station_utils"})
+          {mc[0].itemText(i) for i in range(mc[0].count())} >= {"rf_utils", "serials"})
     card = body.findChild(QLabel, "FuncCard")
     check("function: one-line description, details and source in the tooltip", card is not None
           and card.isVisible() and card.text() == "Propose the next UUT serial number."
-          and "station_utils.py, line" in card.toolTip() and "zero padding" in card.toolTip(),
+          and "serials.py, line" in card.toolTip() and "zero padding" in card.toolTip(),
           card.text()[:120] if card else "none")
     rows = {c.objectName(): c for c in body.findChildren(QComboBox)
             if c.objectName().startswith(("py_inputs_", "py_outputs_"))}
@@ -1429,10 +1662,10 @@ def s_python_modules(w):
     wait()
     check("card and outputs follow the function", "Convert dBm to watts." in body.findChild(QLabel, "FuncCard").text()
           and body.findChild(QComboBox, "py_outputs_w") is not None and body.findChild(QComboBox, "py_inputs_p"))
-    mcb.setCurrentText("station_utils")
+    mcb.setCurrentText("serials")
     fc.setCurrentText("next_serial")
     w.commit()
-    check("restored", st.props["module"] == "station_utils" and st.props["function"] == "next_serial")
+    check("restored", st.props["module"] == "serials" and st.props["function"] == "next_serial")
     check("switching back restores the bindings", st.props.get("inputs") == {"last": "FileVars.last_serial"}
           and st.props.get("outputs") == {"return": "Locals.proposed"}, str((st.props.get("inputs"),
                                                                               st.props.get("outputs"))))
@@ -1442,17 +1675,17 @@ def s_python_modules(w):
     w.commit(refresh_steps=True)
     check("missing module flagged by validation",
           any("module 'nope' not found" in i.message for i in w.issues), str([i.message for i in w.issues][:3]))
-    st.props["module"] = "station_utils"
+    st.props["module"] = "serials"
     w.commit(refresh_steps=True)
     check("valid again", not w.issues, str([i.message for i in w.issues][:3]))
 
     # the user edits the module: the next run uses the new code, no restart
-    path = os.path.join(MOD_DIR, "station_utils.py")
+    path = os.path.join(MOD_DIR, "serials.py")
     src = open(path, encoding="utf-8").read()
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(src + "\n\ndef lot_serial(last):\n    return 'LOT-' + str(last)\n")
-    wait_until(lambda: "lot_serial" in pymod.functions("station_utils"), 3)
-    check("edited module reloaded (new function listed)", "lot_serial" in pymod.functions("station_utils"))
+    wait_until(lambda: "lot_serial" in pymod.functions("serials"), 3)
+    check("edited module reloaded (new function listed)", "lot_serial" in pymod.functions("serials"))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(src.replace("return first", "return 'B-001'"))
     lsv = w.ws.flow.globals[[v.name for v in w.ws.flow.globals].index("last_serial")]
@@ -1467,7 +1700,7 @@ def s_python_modules(w):
     wait(400)
     w.revalidate()
     msg = [i.message for i in w.issues]
-    check("syntax error reported with file and line", any("station_utils.py line" in m for m in msg), str(msg[:2]))
+    check("syntax error reported with file and line", any("serials.py line" in m for m in msg), str(msg[:2]))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(src)
     wait(400)
@@ -1478,6 +1711,248 @@ def s_python_modules(w):
     w.open_module("mes_link")
     check("Create makes a module from a template", os.path.exists(os.path.join(MOD_DIR, "mes_link.py"))
           and "example" in pymod.functions("mes_link") and w.opened_files[-1].endswith("mes_link.py"))
+
+
+def s_python_process(w):
+    print("\n== Python steps in their own process: results, errors, timeout, Stop")
+    with open(os.path.join(MOD_DIR, "hosted.py"), "w", encoding="utf-8") as fh:
+        fh.write("""import os
+import time
+calls = 0
+
+
+def count():
+    global calls
+    calls += 1
+    return calls
+
+
+def pid():
+    return os.getpid()
+
+
+def shapes(values, label):
+    print("shapes of", label)
+    return {"total": sum(values), "twice": [2 * v for v in values]}
+
+
+def boom():
+    raise ValueError("no good")
+
+
+def crash():
+    os._exit(3)
+
+
+def thing():
+    return object()
+
+
+def spin(seconds=30.0):
+    print("spinning", flush=True)
+    end = time.time() + seconds
+    while time.time() < end:
+        pass
+    return 1
+""")
+    with open(os.path.join(MOD_DIR, "needs_pkg.py"), "w", encoding="utf-8") as fh:
+        fh.write("import a_package_that_is_not_here\n\n\ndef f():\n    return 1\n")
+    S, V = ui.Step.make, ui.Variable
+
+    def py(name, fn, out=None, module="hosted", **props):
+        return S("Python", name, module=module, function=fn, outputs=out or {}, **props)
+    seq = ui.Sequence("Hosted")
+    seq.locals = [V("Locals", n, "Number", 0.0) for n in ("c1", "c2", "c3", "total", "pid")]
+    seq.locals.append(V("Locals", "twice", "List", []))
+    go = {"on_error": "Continue"}
+    seq.groups["Main"] = [
+        py("Count 1", "count", {"return": "Locals.c1"}), py("Count 2", "count", {"return": "Locals.c2"}),
+        py("Shapes", "shapes", {"total": "Locals.total", "twice": "Locals.twice"},
+           inputs={"values": "[1, 2.5]", "label": '"è"'}),
+        py("Boom", "boom", **go), py("Crash", "crash", **go),
+        py("Count 3", "count", {"return": "Locals.c3"}),
+        py("Slow", "spin", timeout="0.1 + 0.2", **go), py("Bad timeout", "count", timeout="-1", **go),
+        py("No package", "f", module="needs_pkg", **go), py("Thing", "thing", **go),
+        py("Pid", "pid", {"return": "Locals.pid"})]
+    stop = ui.Sequence("HostedStop")
+    start, spin = S("Log", "Start", text="start"), py("Spin", "spin")
+    after, clean = S("Log", "After", text="after"), S("Log", "Clean", text="clean")
+    stop.groups["Main"], stop.groups["Cleanup"] = [start, spin, after], [clean]
+    w.ws.client.sequences += [seq, stop]
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+    select_seq(w, "client", "Hosted")
+    e = w.engine
+    check("the editor reads a module without running it (its package is missing)", not w.issues
+          and list(pymod.functions("needs_pkg")) == ["f"] and not {"hosted", "needs_pkg"} & set(sys.modules),
+          str([i.message for i in w.issues][:3]))
+    locs = {}
+
+    def run_all():
+        """The run, with the Locals at its last row (the frames are gone at the end)."""
+        seq.groups["Main"][-1].breakpoint = True
+        w.a_run_seq.trigger()
+        if not wait_until(lambda: w.mode == "paused" and not w.worker.busy, 30):
+            return False
+        locs.clear()
+        locs.update(e.frames[0].locals)
+        locs["child"] = e.python.proc.pid if e.python.proc else None
+        w.toggle_pause()
+        return run_and_wait(w) and w.mode == "idle"
+
+    def res(name):
+        s_ = [x for x in seq.groups["Main"] if x.name == name][0]
+        return e.step_result.get(s_.id, ("", ""))
+    check("the run completes", run_all(), e.outcome)
+    out = [x[1] for x in w.log_entries]
+    check("a module keeps its values during the run", (locs["c1"], locs["c2"]) == (1, 2), str(locs))
+    check("numbers, texts and lists cross the process", locs["total"] == 3.5 and locs["twice"] == [2, 5.0], str(locs))
+    check("what a function prints is in the Output", any("[python] shapes of è" in t for t in out))
+    check("an exception: step Error with file and line, traceback in the Output", res("Boom")[1] == "Error"
+          and any("ValueError: no good (hosted.py line 22)" in t for t in out)
+          and any("Traceback" in t for t in out), str(res("Boom")))
+    check("a crash of the process: step Error, the next Python step starts a new one", res("Crash")[1] == "Error"
+          and any("the Python process ended (exit code 3)" in t for t in out) and locs["c3"] == 1, str(locs))
+    check("Timeout of the step: step Error", res("Slow")[1] == "Error"
+          and any("no answer within 0.3 s" in t for t in out), str(res("Slow")))
+    check("a wrong Timeout is an error", res("Bad timeout")[1] == "Error"
+          and any("timeout must be a number of seconds > 0" in t for t in out))
+    check("a missing package: step Error at run time, with its name", res("No package")[1] == "Error"
+          and any("a_package_that_is_not_here" in t for t in out))
+    check("a value that cannot be passed: step Error", res("Thing")[1] == "Error"
+          and any("type object cannot be returned" in t for t in out))
+    check("the functions do not run in the process of the GUI; it ends with the run",
+          res("Pid")[1] == "Done" and locs["child"] not in (None, os.getpid()) and e.python.proc is None, str(locs))
+    seq.groups["Main"] = seq.groups["Main"][:1] + seq.groups["Main"][-1:]
+    w.commit(refresh_steps=True)
+    check("every run loads the modules again", run_all() and locs["c1"] == 1, str(locs))
+
+    # an endless function: the timeout of the bench, then Stop in every way a run can be there
+    select_seq(w, "client", "HostedStop")
+    select_step(w, "Spin")
+    check("Timeout empty: the field shows the one of the bench",
+          field(w, "Timeout [s]").placeholderText() == "10 (bench)", field(w, "Timeout [s]").placeholderText())
+    shot(w, "python_timeout")
+
+    def ended(outcome):
+        ok = run_and_wait(w, 5) and w.mode == "idle"
+        return (ok and e.outcome.startswith(outcome) and e.step_result.get(clean.id, ("", ""))[1] == "Done"
+                and after.id not in e.step_result and e.python.proc is None
+                and not e.holding and w.link.binfo()["owner"] is None)
+
+    def spinning(times=1):
+        """The function is running, for the times-th time in this run."""
+        return wait_until(lambda: sum(x[1] == "[python] spinning"
+                                      for x in w.log_entries[w._log_from:]) == times, 8)
+    declared = w.ws.bench.python
+    w.ws.bench.python = dict(declared, timeout_s=0.5)
+    w.a_run_seq.trigger()
+    check("timeout of the bench: Error, Cleanup executed, bench free", ended("Error"), e.outcome)
+    w.ws.bench.python = declared
+
+    w.a_run_seq.trigger()
+    spinning()
+    t0 = time.time()
+    w.stop_run()
+    check("Stop during a function: it ends at once, Cleanup executed, bench free",
+          ended("Terminated (user stop)") and time.time() - t0 < 3 and e.step_result[spin.id][1] == "Stopped",
+          f"{e.outcome} {time.time() - t0:.1f} s {e.step_result.get(spin.id)}")
+
+    def paused():
+        return wait_until(lambda: w.mode == "paused" and not w.worker.busy, 15)
+    start.breakpoint = True
+    w.a_run_seq.trigger()
+    paused()
+    w.step_over()
+    paused()
+    w.step_over()
+    spinning()
+    w.stop_run()
+    check("Stop during F10 on the function: the run ends, it does not pause in the Cleanup",
+          ended("Terminated (user stop)"), f"{w.mode} {e.outcome}")
+    w.a_run_seq.trigger()
+    paused()
+    select_step(w, "Spin")
+    w.a_run_sel.trigger()
+    spinning()
+    w.stop_run()
+    check("Stop during the function run in a pause (Ctrl+R): the same", ended("Terminated (user stop)"),
+          f"{w.mode} {e.outcome}")
+    start.breakpoint = False
+    w.a_run_seq.trigger()
+    spinning()
+    w.toggle_pause()
+    w.stop_run()
+    check("Pause, then Stop, during the function: the same", ended("Terminated (user stop)"),
+          f"{w.mode} {e.outcome}")
+    stop.groups["Cleanup"] = [py("Spin again", "spin")]
+    w.commit(refresh_steps=True)
+    w.a_run_seq.trigger()
+    spinning()
+    w.stop_run()
+    again = spinning(2)
+    w.stop_run()
+    check("a second Stop ends a function of the Cleanup", again and run_and_wait(w, 5) and w.mode == "idle"
+          and e.python.proc is None and w.link.binfo()["owner"] is None, f"{w.mode} {e.outcome}")
+
+    def issue(decl):
+        w.ws.bench.python = decl
+        w.revalidate()
+        return " | ".join(i.message for i in w.issues)
+    check("no Python declared by the bench: validation error that says what to write",
+          '"timeout_s": 10' in issue({}), issue({}))
+    check("an interpreter that is not there, a wrong timeout: validation errors",
+          "'nope.exe' not found" in issue({"interpreter": "nope.exe", "timeout_s": 10})
+          and "timeout_s must be" in issue(dict(declared, timeout_s=0)), issue(dict(declared, timeout_s=0)))
+    check("declared again: valid", issue(declared) == "", issue(declared))
+    select_seq(w, "client", "Entry")
+    w.ws.client.sequences.remove(seq)
+    w.ws.client.sequences.remove(stop)
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+
+
+def s_names(w):
+    print("\n== names: menus, toolbar, Cut, Exit Loop, the same outcome everywhere")
+    menus = {a.text(): [x.text() for x in a.menu().actions() if x.text()]
+             for a in w.titlebar.findChildren(ui.QMenuBar)[0].actions()}
+    check("menus: File, Edit, Run, View", list(menus) == ["File", "Edit", "Run", "View"], str(list(menus)))
+    check("the Run menu has the whole names, the toolbar the short ones",
+          menus["Run"][:2] == ["▶  Run with flow", "▷  Run sequence"]
+          and w.a_run_flow.iconText() == "▶ Run" and w.a_run_seq.iconText() == "▷ Sequence", str(menus["Run"][:3]))
+    S = ui.Step.make
+    seq = ui.Sequence("Names")
+    seq.locals = [ui.Variable("Locals", "i", "Number", 0.0)]
+    seq.groups["Main"] = [
+        S("For", "Loop", var="Locals.i", start="1", stop="5", step="1"),
+        S("If", "Third?", cond="Locals.i == 3"), S("Exit Loop", "Leave"), S("End", "End"),
+        S("End", "End"),
+        S("Test", "Left at 3", result="i", mode="Expression", expr="Locals.i", comp="EQ", nominal="3"),
+        S("Test", "Too high", result="i", mode="Expression", expr="Locals.i", comp="LE", high="1"),
+        S("Log", "To cut", text="x")]
+    w.ws.client.sequences.append(seq)
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
+    select_seq(w, "client", "Names")
+    select_step(w, "To cut")
+    w.steps.setFocus()
+    key(w, Qt.Key_X, Qt.ControlModifier)
+    check("Ctrl+X cuts the step", [x.name for x in seq.groups["Main"]][-1] == "Too high" and len(w.clipboard) == 1)
+    w.a_run_seq.trigger()
+    e = w.engine
+    ok = run_and_wait(w) and w.mode == "idle"
+    by = {x.name: e.step_result.get(x.id, ("", ""))[1] for x in seq.groups["Main"]}
+    check("Exit Loop leaves the loop", ok and by["Left at 3"] == "PASS", str(by))
+    out = [x for x in w.log_entries if "Run finished" in x[1]][-1]
+    con = sqlite3.connect(DB_FILE)
+    db_out = con.execute("SELECT outcome FROM run WHERE id=?", (e.run_id,)).fetchone()[0]
+    con.close()
+    check("a failed run without flow: Failed in Output, banner and DB", out[1].endswith("Run finished: Failed")
+          and out[2] == "error" and db_out == "Failed" and "FAILED" in w.run_banner.text(), f"{out} {db_out}")
+    select_seq(w, "client", "Entry")
+    w.ws.client.sequences.remove(seq)
+    w.commit(refresh_steps=True)
+    w.refresh_seq_tree()
 
 
 def s_python_interface(w):
@@ -1551,7 +2026,7 @@ def s_code_fields(w):
     select_seq(w, "client", "Entry")
     w.a_run_seq.trigger()
     wait_until(lambda: w.mode == "idle", 40)
-    check("multi-line condition runs", w.engine.outcome.startswith(("Completed", "Passed")), w.engine.outcome)
+    check("multi-line condition runs", w.engine.outcome.startswith("Passed"), w.engine.outcome)
     st.props["cond"] = orig
     w.commit(refresh_steps=True)
 
@@ -1590,8 +2065,8 @@ def s_test_steps(w):
     c = comp_combo(w)
     codes = [c.itemData(i) for i in range(c.count()) if c.itemData(i)]
     heads = [c.itemText(i) for i in range(c.count()) if not c.itemData(i)]
-    check("Check combo: none, then Numeric / Text / Boolean groups", c is not None and c.currentData() == "LE"
-          and codes == list(ui.COMPARISONS) and heads == ["Numeric", "Text", "Boolean"], str(heads))
+    check("Check combo: none, then Number / String / Boolean groups", c is not None and c.currentData() == "LE"
+          and codes == list(ui.COMPARISONS) and heads == ["Number", "String", "Boolean"], str(heads))
     lo, hi = field(w, "Low limit"), field(w, "High limit")
     check("LE: only the high limit is shown, no Nominal / Expected rows", hi.isVisible() and not lo.isVisible()
           and row_shown(w, "Limits") and not row_shown(w, "Nominal") and not row_shown(w, "Expected"))
@@ -1606,7 +2081,7 @@ def s_test_steps(w):
           and field(w, "Nominal").text() == "28" and field(w, "Tolerance").text() == "0.5")
     shot(w, "22_test_eq")
     st, it = select_step(w, "SA identity")
-    check("Text check: Expected row, no limits, unit hidden", row_shown(w, "Expected")
+    check("String check: Expected row, no limits, unit hidden", row_shown(w, "Expected")
           and not row_shown(w, "Limits") and not row_shown(w, "Nominal") and not field(w, "Unit").isVisible())
 
     # a new sequence with Test steps on expressions (no instruments) + one raw text check
@@ -1631,7 +2106,7 @@ def s_test_steps(w):
     check("GE: only the low limit, marked required", lo.isVisible() and not hi.isVisible()
           and "required" in lo.placeholderText(), lo.placeholderText())
     w.commit(refresh_steps=True)
-    check("GE without low limit: validation issue", any("required by the comparison" in i.message
+    check("GE without low limit: validation issue", any("required by the check x ≥ low" in i.message
                                                         for i in w.issues), str([i.message for i in w.issues][:3]))
     type_into(w, "Low limit", "3")
     new_test("Expr EQ", "28.3", "EQ")
@@ -1651,7 +2126,7 @@ def s_test_steps(w):
     type_into(w, "Expected", '"fake"')
     field(w, "Ignore case").setChecked(True)
     wait()
-    check("Text check on Raw: Raw command and Expected shown, Value hidden",
+    check("String check on Raw: Raw command and Expected shown, Value hidden",
           row_shown(w, "Raw command") and row_shown(w, "Expected") and not row_shown(w, "Value")
           and st.props["ignore_case"] is True)
     new_test("Serial regex", '"SN-0042"', "REGEX")
@@ -1708,7 +2183,7 @@ def s_test_steps(w):
     check("Write / Test values without arrows", "←" not in it_w.text(ui.C_VAL) and it_w.text(ui.C_VAL) == "3",
           it_w.text(ui.C_VAL))
     w.side_tabs.setCurrentIndex(0)
-    check("UUT status Failed (a test failed)", w.engine.uut_status() == "Failed", w.engine.uut_status())
+    check("UUT outcome Failed (a test failed)", w.engine.uut_outcome() == "Failed", w.engine.uut_outcome())
     w.side_tabs.setCurrentIndex(1)
     wait()
     shot(w, "24_test_results")
@@ -1765,19 +2240,19 @@ def s_run_mode(w):
     select_step(w, "For each frequency")
     check("flow step: Force Pass / Force Fail not available", not run_mode_action(w, "Force Pass").isEnabled()
           and run_mode_action(w, "Skip").isEnabled())
-    # Properties › Execution
+    # Properties › Options
     st, it = select_step(w, "Supply voltage")
     body = w.props_scroll.widget()
     combo = body.findChild(QComboBox, "run_mode")
     tog = body.findChild(QToolButton, "exec_toggle")
-    check("Execution: Run mode combo, summarized in the section title", combo is not None
+    check("Options: Run mode combo, summarized in the section title", combo is not None
           and combo.currentText() == "Force Fail" and "force fail" in tog.text() and tog.isChecked(), tog.text())
     shot(w, "26_run_mode")
 
-    # run with the UUT flow
+    # run with the flow
     set_speed(w, len(ui.SPEEDS) - 1)
     w.a_run_flow.trigger()
-    check("UUT flow run completes", wait_until(lambda: w.mode == "idle", 60), w.mode)
+    check("flow run completes", wait_until(lambda: w.mode == "idle", 60), w.mode)
     select_seq(w, "client", "Entry")
     stat = {n: find_item(w, n)[1].text(ui.C_STAT) for n in ("Supply voltage", "SA identity", "W-CDMA modulation")}
     check("Force Fail → FAIL, Force Pass → PASS, Skip → Skipped (not executed)",
@@ -1799,7 +2274,7 @@ def s_run_mode(w):
     check("DB: run_mode column on the forced Test rows and on the skipped Write message",
           sorted(dbrows) == [("SA identity", None, "PASS", "Force Pass"), ("Supply voltage", None, "FAIL", "Force Fail")]
           and ("W-CDMA modulation", "warn", "Skip") in msgs and nf == (2, "Failed"), f"{dbrows} {msgs} {nf}")
-    check("UUT Failed, 2 forced steps counted and shown in the banner", w.engine.uut_status() == "Failed"
+    check("UUT Failed, 2 forced steps counted and shown in the banner", w.engine.uut_outcome() == "Failed"
           and w.engine.uut["forced"] == 2 and "2 forced" in w.run_banner.text(), w.run_banner.text()[-160:])
     trace = " ".join(t["text"] for t in w.engine.trace if t.get("kind") == "flow")
     check("trace notes the forced step", "run mode Force Fail (not executed)" in trace)
@@ -1818,17 +2293,17 @@ def s_run_mode(w):
 
 
 def s_globals(w):
-    print("\n== globals: Variables sections, Test sequence / UUT flow, station state")
+    print("\n== globals: Variables sections, Test sequence / flow, kept values")
     tops = [w.seq_tree.topLevelItem(i).text(0) for i in range(w.seq_tree.topLevelItemCount())]
-    check("tree: 'Test sequence' and 'UUT flow' files", any(t.startswith("Test sequence · rf_char.tcseq") for t in tops)
-          and any(t.startswith("UUT flow · default.tcflow") for t in tops), str(tops))
+    check("tree: 'Test sequence file' and 'flow'", any(t.startswith("Test sequence file · rf_char.tcseq") for t in tops)
+          and any(t.startswith("Flow · flow.tcseq") for t in tops), str(tops))
     select_seq(w, "client", "Entry")
     heads = [(r, v) for r, (sc, v) in enumerate(w.var_rows) if sc is None]
     texts = [w.vars.item(r, 0).text() for r, _ in heads]
-    check("Variables: Sequence / FileVars / Bench sections",
+    check("Variables: Sequence / FileVars / BenchVars sections",
           [k for _, k in heads] == ["seq", "file", "bench"] and texts[0].startswith("▾ Sequence · Entry")
-          and texts[1].startswith("▾ FileVars · rf_char.tcseq") and texts[2].startswith("▾ Bench · RF-BENCH-01")
-          and w.vars.columnSpan(heads[0][0], 0) == 7, str(texts))
+          and texts[1].startswith("▾ FileVars · rf_char.tcseq") and texts[2].startswith("▾ BenchVars · RF-BENCH-01")
+          and w.vars.columnSpan(heads[0][0], 0) == 9, str(texts))
     file_rows = [r for r, (sc, v) in enumerate(w.var_rows) if sc == "FileVars"]
     w.on_vars_cell_clicked(heads[1][0], 0)
     wait()
@@ -1838,8 +2313,8 @@ def s_globals(w):
     wait()
     check("…and expands it", not any(w.vars.isRowHidden(r) for r in file_rows))
     shot(w, "29_variables_sections")
-    # restart: a fresh workspace picks up the kept serial from the station state file
-    ws2 = ui.make_workspace()
+    # restart: a fresh workspace picks up the kept serial from the kept values file
+    ws2 = make_workspace()
     applied = ui.state.load(ws2)
     last2 = [v for v in ws2.flow.globals if v.name == "last_serial"][0]
     last = [v for v in w.ws.flow.globals if v.name == "last_serial"][0]
@@ -1854,7 +2329,7 @@ def s_globals(w):
     a[0].trigger()
     wait()
     check("forgotten: next run starts from the declared value, state file updated", last.kept is None
-          and "last_serial" not in json.load(open(STATE_FILE, encoding="utf-8"))["files"].get("default.tcflow", {}))
+          and "last_serial" not in json.load(open(STATE_FILE, encoding="utf-8"))["files"].get("flow.tcseq", {}))
     select_seq(w, "client", "Entry")
 
 
@@ -1871,7 +2346,7 @@ def s_comment(w):
     check("Comment inserted from the catalog (Misc)", st is not None and st.type == "Comment"
           and "Comment" in dict(ui.STEP_CATALOG)["Misc"], st and st.type)
     body = w.props_scroll.widget()
-    check("Properties: the name row is the comment, no Execution section",
+    check("Properties: the name row is the comment, no Options section",
           field(w, "Comment") is not None and field(w, "Details") is not None
           and body.findChild(QToolButton, "exec_toggle") is None)
     type_into(w, "Comment", "Power supply is on from here")
@@ -1887,34 +2362,35 @@ def s_comment(w):
     _, itn = find_item(w, "Frequency sweep: ramp to target power, then run the tests")
     check("comments do nothing at run time: no value, status or time",
           (it.text(ui.C_VAL), it.text(ui.C_STAT), it.text(ui.C_TIME)) == ("", "", "")
-          and itn.text(ui.C_STAT) == "" and w.engine.outcome.startswith(("Completed", "Passed")), w.engine.outcome)
+          and itn.text(ui.C_STAT) == "" and w.engine.outcome.startswith("Passed"), w.engine.outcome)
     w.delete_steps()
 
 
 def s_database(w):
-    print("\n== results database: run / result / message, Messages tab, run diary")
+    print("\n== results database: run / result / message, Log tab, run diary")
     select_seq(w, "client", "Entry")
+    wait_until(lambda: not w.reports, 20)     # the report of the run before writes its end in the Output
     w.a_run_flow.trigger()
-    check("UUT flow run completes", wait_until(lambda: w.mode == "idle", 60), w.mode)
+    check("flow run completes", wait_until(lambda: w.mode == "idle", 60), w.mode)
     rid = w.engine.run_id
     con = sqlite3.connect(DB_FILE)
-    run = con.execute("SELECT kind, serial, station, outcome, n_pass, n_fail, n_recorded, ended, meta FROM run WHERE id=?",
+    run = con.execute("SELECT kind, serial, bench, outcome, n_pass, n_fail, n_recorded, ended, meta FROM run WHERE id=?",
                       (rid,)).fetchone()
     meta = json.loads(run[8])
-    check("run row: UUT run with serial, station, outcome, counts, end time",
+    check("run row: UUT run with serial, bench, outcome, counts, end time",
           run[0] == "uut" and run[1] == w.engine.serial and run[2] == "RF-BENCH-01" and run[3] == "Passed"
           and run[4] == w.engine.uut["PASS"] and run[6] == w.engine.uut["Recorded"] and run[7], str(run[:8]))
     check("run meta: file versions, configuration snapshot, instruments",
-          set(meta["files"]) == {"rf_char.tcseq", "default.tcflow"} and len(meta["files"]["rf_char.tcseq"]["sha1"]) == 12
-          and "cable_loss_db" in meta["config"]["Bench"] and "target_power" in meta["config"]["FileVars"]["rf_char.tcseq"]
+          set(meta["files"]) == {"rf_char.tcseq", "flow.tcseq"} and len(meta["files"]["rf_char.tcseq"]["sha1"]) == 12
+          and "cable_loss_db" in meta["config"]["BenchVars"] and "target_power" in meta["config"]["FileVars"]["rf_char.tcseq"]
           and any(i["name"] == "sa" for i in meta["instruments"]), str(list(meta)))
     n_db = con.execute("SELECT COUNT(*) FROM result WHERE run_id=?", (rid,)).fetchone()[0]
     n_mem = sum(1 for r in w.engine.results if r["run"] == rid)
-    check("F5: Results, Messages, TC trace and Output hold this UUT only",
+    check("F5: Results, Log, TC trace and Output hold this UUT only",
           all(r["run"] == rid for r in w.engine.results) and w.results.rowCount() == len(w.engine.results)
           and all(m["exec"] == w.engine.exec_id for m in w.engine.messages)
           and w.messages.rowCount() == len(w.engine.messages)
-          and w.log_entries[0][1].startswith("══ Start: UUT flow")
+          and w.log_entries[0][1].startswith("══ Start: Flow")
           and not any(f"run #{rid - 1}" in e[1] for e in w.log_entries)
           and w.engine.trace and w.engine.trace[0]["t"] < 1.0,
           f"{w.log_entries[0][1]!r} results runs {sorted({r['run'] for r in w.engine.results})}")
@@ -1931,7 +2407,7 @@ def s_database(w):
           str(logs))
     con.close()
     tabs = [w.side_tabs.tabText(i) for i in range(w.side_tabs.count())]
-    check("Messages tab with the Log lines", tabs[2].startswith("Messages (") and
+    check("Log tab with the Log lines", tabs[2].startswith("Log (") and
           any(w.messages.item(r, 6).text().startswith("UUT ") for r in range(w.messages.rowCount())), tabs[2])
     w.side_tabs.setCurrentIndex(2)
     wait()
@@ -1939,15 +2415,15 @@ def s_database(w):
     w.side_tabs.setCurrentIndex(0)
     diaries = [f for f in os.listdir(LOGS_DIR) if f"_run{rid}_" in f and f.endswith(".log")]
     text = open(os.path.join(LOGS_DIR, diaries[0]), encoding="utf-8").read() if diaries else ""
-    check("run diary written (logs/<date>_run<id>_<serial>.log)", len(diaries) == 1 and "Start: UUT flow" in text
+    check("run diary written (logs/<date>_run<id>_<serial>.log)", len(diaries) == 1 and "Start: Flow" in text
           and "Run finished" in text, str(diaries))
 
-    print("\n== tags and the report script of the station")
+    print("\n== tags and the report script of the bench")
     con = sqlite3.connect(DB_FILE)
     tags = dict(con.execute("SELECT key, value FROM tag WHERE run_id=?", (rid,)).fetchall())
     n_rows = con.execute("SELECT COUNT(*) FROM result WHERE run_id=?", (rid,)).fetchone()[0]
     con.close()
-    check("Tag steps of StationSetup in the DB (SA identity, ambient temperature)",
+    check("Tag steps of BenchSetup in the DB (SA identity, ambient temperature)",
           tags.get("sa_idn", "").startswith("FAKE,rfsim-sa") and is_number(tags.get("ambient_temp_C", "")),
           str(tags))
     check("report script ends without errors", wait_until(lambda: not w.reports, 20)
@@ -1985,18 +2461,178 @@ def s_database(w):
 
 # ---------------------------------------------------------------------------
 
+def s_files(w):
+    print("\n== files: the bench folder (bench, flow), the test sequence files")
+    rf = os.path.join(SEQ_DIR, "rf_char.tcseq")
+    check("loaded from the folders: test sequence file, flow and bench",
+          w.paths == {"client": rf, "flow": os.path.join(BENCH_DIR, "flow.tcseq"),
+                      "bench": os.path.join(BENCH_DIR, "bench.json")}, str(w.paths))
+    check("the demo files are in the folders", sorted(os.listdir(BENCH_DIR)) == ["bench.json", "flow.tcseq"]
+          and os.listdir(SEQ_DIR) == ["rf_char.tcseq"], f"{os.listdir(BENCH_DIR)} {os.listdir(SEQ_DIR)}")
+    def disk():
+        return {k: files.read_text(p) for k, p in w.paths.items() if p}
+
+    def tops():
+        return [w.seq_tree.topLevelItem(i).text(0) for i in range(w.seq_tree.topLevelItemCount())]
+
+    def describe(kind, seq, text):
+        select_seq(w, kind, seq)
+        w.cur_seq.description = text
+        w.commit()
+
+    w.save_all()                        # the changes of the scenarios before
+    check("after Save all: no file is modified, no * anywhere", w.modified == [] and not any("*" in t for t in tops())
+          and "*" not in w.st_info.text() + w.titlebar.title.text() and not w.a_save_all.isEnabled(), str(tops()))
+    describe("client", "Entry", "changed by the self-test")
+    check("a change marks its file with *, in the tree, in the title and in the status bar", w.modified == ["client"]
+          and tops() == ["Test sequence file · rf_char.tcseq *", "Flow · flow.tcseq"]
+          and w.titlebar.title.text() == "rf_char.tcseq * › Entry" and "rf_char.tcseq * ·" in w.st_info.text()
+          and w.a_save_all.isEnabled(), f"{tops()} {w.titlebar.title.text()} {w.st_info.text()}")
+    describe("flow", "Run", "flow changed by the self-test")
+    bench_var = w.ws.bench.variables[0]
+    bench_value = bench_var.value
+    bench_var.value = "changed by the self-test"
+    w.commit()
+    heads = [w.vars.item(r, 0).text() for r, (sc, _) in enumerate(w.var_rows) if sc is None]
+    check("flow and bench changed: three files marked, Variables headers too", w.modified == ["client", "flow", "bench"]
+          and heads[1].endswith("flow.tcseq *") and "BenchVars" in heads[2] and heads[2].endswith(" *"), str(heads))
+    shot(w, "modified_files")
+    check("Save as is off with the flow on screen", not w.a_save_as.isEnabled() and w.a_save.isEnabled())
+    before = disk()
+    w.a_save.trigger()
+    after = disk()
+    check("Save writes only the file on screen (flow)", [k for k in after if after[k] != before[k]] == ["flow"]
+          and w.modified == ["client", "bench"], str(w.modified))
+    select_seq(w, "client", "Entry")
+    check("Save as is on with the test sequence file on screen", w.a_save_as.isEnabled())
+    w.a_save.trigger()
+    now = disk()
+    check("Save writes only the file on screen (test sequence file)", [k for k in now if now[k] != after[k]] == ["client"]
+          and files.read_json(rf)["sequences"][0]["description"] == "changed by the self-test"
+          and w.modified == ["bench"], str(w.modified))
+    w.a_save.trigger()
+    check("Save without changes writes nothing and says so", disk() == now and "no changes to save" in w.log_entries[-1][1])
+    asked = []
+
+    class Box(ui.QMessageBox):          # the questions, answered by the test
+        answer = None
+
+        @staticmethod
+        def question(_, title, text, buttons=None, default=None):
+            asked.append((title, text))
+            return Box.answer
+
+        @staticmethod
+        def warning(*_):
+            return None
+    real, ui.QMessageBox, ui.AUTO = ui.QMessageBox, Box, False
+    try:
+        check("New and Open do not ask about the bench", w._may_discard("Open", ["client"]) and not asked, str(asked))
+        describe("client", "Entry", "again")
+        Box.answer = real.Cancel
+        check("closing names the modified files, Cancel stays", not w._may_discard("Close")
+              and "rf_char.tcseq" in asked[-1][1] and "bench.json" in asked[-1][1] and "flow.tcseq" not in asked[-1][1], str(asked))
+        Box.answer = real.SaveAll
+        check("Save all from the question writes them", w._may_discard("Close") and w.modified == []
+              and files.load_bench()[2].variables[0].value == "changed by the self-test", str(w.modified))
+        bench_var.value = bench_value
+        w.commit()
+        by_hand = files.read_json(w.paths["bench"])
+        by_hand["by_hand"] = 1
+        files.write_json(w.paths["bench"], by_hand)
+        Box.answer = real.Cancel
+        check("a file changed on disk is not overwritten without asking", not w.save_all()
+              and "changed on disk" in asked[-1][1] and "by_hand" in files.read_json(w.paths["bench"])
+              and w.modified == ["bench"], str(asked[-1:]))
+        Box.answer = real.Yes
+        check("... and is overwritten if the user says so", w.save_all() and w.modified == []
+              and "by_hand" not in files.read_json(w.paths["bench"]))
+    finally:
+        ui.QMessageBox, ui.AUTO = real, True
+    describe("flow", "Run", "kept through Open")
+    select_seq(w, "client", "Entry")
+    copy = os.path.join(SEQ_DIR, "copy.tcseq")
+    os.environ["TCSEQ_SAVE_AS"] = copy
+    check("Save as: a new name in the sequences folder", w.save_as() and w.paths["client"] == copy
+          and w.ws.client.name == "copy.tcseq" and os.path.exists(copy) and w.titlebar.title.text().startswith("copy.tcseq"),
+          w.titlebar.title.text())
+    describe("client", "Entry", "before undo")
+    w.undo()
+    check("Undo after Save as keeps the new name", w.ws.client.name == "copy.tcseq" and w.modified == ["flow"],
+          f"{w.ws.client.name} {w.modified}")
+    check("the last file used is in the view choices", w.view_prefs()["last_file"] == copy)
+    bench, flow = w.ws.bench, w.ws.flow
+    w.new_file()
+    check("New: an empty test sequence file with Entry, the bench stays",
+          w.ws.client.name == "untitled.tcseq" and w.paths["client"] is None
+          and [q.name for q in w.ws.client.sequences] == ["Entry"] and w.ws.bench is bench and w.ws.flow is flow
+          and w.modified == ["flow"], str(w.modified))
+    w.open_files(rf)
+    check("Open: only the test sequence file, the bench stays", w.ws.client.name == "rf_char.tcseq"
+          and w.paths["client"] == rf and w.ws.bench is bench and w.ws.flow is flow
+          and w.modified == ["flow"], str(w.modified))
+    check("Save all writes the flow left modified", w.save_all() and w.modified == []
+          and "kept through Open" in files.read_text(w.paths["flow"]))
+    w.open_files(os.path.join(BENCH_DIR, "flow.tcseq"))
+    check("a flow is not opened as a test sequence file", w.paths["client"] == rf
+          and "not a test sequence file" in w.log_entries[-1][1], w.log_entries[-1][1])
+    flow_before = open(w.paths["flow"], encoding="utf-8").read()
+    refused = []
+    for target in (os.path.join(BENCH_DIR, "flow.tcseq"), os.path.join(BENCH_DIR, "product.tcseq"),
+                   os.path.join(SEQ_DIR, "FLOW.tcseq")):
+        os.environ["TCSEQ_SAVE_AS"] = target
+        refused.append(not w.save_as() and w.paths["client"] == rf and w.ws.client.name == "rf_char.tcseq"
+                       and "Not saved" in w.log_entries[-1][1])
+    check("Save as: not in the bench folder, not with the name of the flow", all(refused)
+          and sorted(os.listdir(BENCH_DIR)) == ["bench.json", "flow.tcseq"]
+          and open(w.paths["flow"], encoding="utf-8").read() == flow_before
+          and "FLOW.tcseq" not in os.listdir(SEQ_DIR), f"{refused} {w.log_entries[-1][1]}")
+    twin = os.path.join(SEQ_DIR, "flow.tcseq")
+    shutil.copy(rf, twin)
+    w.open_files(twin)
+    check("Open: a test sequence file with the name of the flow is refused", w.paths["client"] == rf
+          and "name of the flow" in w.log_entries[-1][1], w.log_entries[-1][1])
+    os.remove(twin)
+    bad = os.path.join(ARGS.out, "bad_bench")
+    shutil.rmtree(bad, ignore_errors=True)
+    os.makedirs(bad)
+    errs = []
+    for step in ("empty", "bench", "two flows"):
+        if step == "bench":
+            shutil.copy(os.path.join(BENCH_DIR, "bench.json"), bad)
+        if step == "two flows":
+            shutil.copy(os.path.join(BENCH_DIR, "flow.tcseq"), bad)
+            shutil.copy(os.path.join(BENCH_DIR, "flow.tcseq"), os.path.join(bad, "other.tcseq"))
+        try:
+            files.load_bench(bad)
+            errs.append("")
+        except files.FilesError as e:
+            errs.append(str(e))
+    check("a bench folder without bench.json, without a flow or with two is refused, saying why",
+          "bench.json is missing" in errs[0] and "found 0" in errs[1]
+          and "found 2: flow.tcseq, other.tcseq" in errs[2], str(errs))
+    ws_, paths_, note = ui.load_files(None, os.path.join(SEQ_DIR, "gone.tcseq"))
+    check("the last file used is gone: a new file, and the note says why",
+          paths_["client"] is None and ws_.client.name == "untitled.tcseq" and "gone.tcseq" in note, note)
+    os.remove(copy)
+
+
 def main():
     apply_theme(app, "dark")
-    w = ui.EditorWindow("dark")
+    files.write_demo()
+    ws, paths, _ = ui.load_files(os.path.join(SEQ_DIR, "rf_char.tcseq"))
+    w = ui.EditorWindow("dark", ws, paths)
     w.resize(1680, 980)
     w.show()
     w.activateWindow()
     QTest.qWaitForWindowActive(w, 2000)
     w.steps.setFocus()
     wait(150)
-    for sc in (s_product, s_corrections, s_variables, s_startup, s_testcore, s_new_sequence, s_debug_demo, s_stepping, s_view_prefs, s_trace, s_live_highlight, s_stop, s_validation,
+    for sc in (s_product, s_corrections, s_variables, s_startup, s_testcore, s_new_sequence, s_debug_demo, s_stepping, s_debug_paused, s_view_prefs, s_trace, s_live_highlight, s_stop, s_validation,
                s_collapsed_and_light, s_interface, s_pm_features, s_python_modules,
-               s_python_interface, s_code_fields, s_test_steps, s_run_mode, s_comment, s_globals, s_database):
+               s_python_process, s_names, s_python_interface, s_code_fields, s_test_steps, s_run_mode, s_comment, s_globals, s_database, s_files):
+        if ARGS.only and sc.__name__ not in ARGS.only:
+            continue
         try:
             sc(w)
         except Exception as e:

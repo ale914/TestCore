@@ -1,6 +1,6 @@
 """CSV report of one run, from the results database of TCSeq.
 
-TCSeq runs it at the end of every run when the station names it (bench.json, "report"):
+TCSeq runs it at the end of every run when the bench names it (bench.json, "report"):
 
     python report_csv.py --db <results db> --run <run id> --out <folder>
 
@@ -8,7 +8,7 @@ It is an ordinary script, to be changed as needed: it only reads the database (t
 result; see tcseq/db.py) and writes one file. What it prints goes to the TCSeq log.
 
 The file: first the conditions of the test, one "key;value" per line (the run, then every Tag of
-the run, then the instruments of the station, the corrections and the files they read), an empty line, then one line per measurement.
+the run, then the instruments of the bench, the corrections and the files they read), an empty line, then one line per measurement.
 The separator is ";" (Excel with Italian settings); numbers keep the decimal point.
 """
 
@@ -56,7 +56,7 @@ def main():
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:      # BOM: Excel reads UTF-8
         w = csv.writer(fh, delimiter=SEP)
         head = [("run", run["id"]), ("kind", run["kind"]), ("serial", run["serial"] or ""),
-                ("station", run["station"]), ("operator", run["operator"]),
+                ("bench", run["bench"]), ("operator", run["operator"]),
                 ("started", run["started"]), ("ended", run["ended"]), ("outcome", run["outcome"]),
                 ("pass", run["n_pass"]), ("fail", run["n_fail"]), ("error", run["n_error"]),
                 ("entry", meta.get("entry", ""))]

@@ -10,7 +10,7 @@ TCSeq reaches the instruments only through TestCore (TC), with two connections:
   FAULT), at once, even in the middle of a long command.
 
 If nothing answers on the port, TCSeq starts TC itself, with a bench file written from the
-instruments of the station and a journal file, and stops it (`SHUTDOWN`) when TCSeq closes. A TC
+instruments of bench.json and a journal file, and stops it (`SHUTDOWN`) when TCSeq closes. A TC
 that was already running (started by hand, or left by a TCSeq that crashed) is used as it is and
 left running.
 
@@ -80,9 +80,9 @@ def driver_ref(driver: str) -> str:
 
 
 def bench_lines(bench) -> list[str]:
-    """The bench file of TC: one line per instrument of the station, in the station order (it is
+    """The bench file of TC: one line per instrument of bench.json, in its order (it is
     the order in which TC makes the sources safe)."""
-    lines = [f"# written by TCSeq for the station {bench.name}"]
+    lines = [f"# written by TCSeq for the bench {bench.name}"]
     for name, inst in bench.instruments.items():
         words = [name, driver_ref(inst["driver"])]
         if inst.get("address"):
@@ -124,7 +124,7 @@ class TcLink:
     # --- start ------------------------------------------------------------------------------
     def connect(self, bench) -> list[str]:
         """Make sure TC runs and both connections are open. Returns notes for the operator
-        (instruments that differ between the station and TC). Raises TcError."""
+        (instruments that differ between bench.json and TC). Raises TcError."""
         notes = []
         if self.control is not None:
             try:
@@ -200,7 +200,7 @@ class TcLink:
                 notes.append(f"{name}: not on TestCore")
         extra = sorted(on_tc - set(bench.instruments))
         if extra:
-            notes.append("on TestCore but not in the station: " + ", ".join(extra))
+            notes.append("on TestCore but not in bench.json: " + ", ".join(extra))
         return notes
 
     # --- commands ---------------------------------------------------------------------------

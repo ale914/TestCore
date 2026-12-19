@@ -1,9 +1,10 @@
 """User Python code modules for the Python step.
 
 Modules are plain .py files in the modules folder (default: <project>/modules, or the folder in
-the TCSEQ_MODULES environment variable). They belong to the user, not to TCSeq: station and product
+the TCSEQ_MODULES environment variable). They belong to the user, not to TCSeq: bench and product
 logic (serial numbers, MES lookups, calculations) lives there and can be changed without touching
-TCSeq. A module is reloaded automatically when its file changes.
+TCSeq. The functions run in a process of their own, with the interpreter of the bench (pyhost.py).
+Here the files are only read, never executed: the editor does not need the packages they import.
 
 Return convention for a function called by a Python step:
   - a dict      → each key can be mapped to a variable (Outputs)
@@ -12,7 +13,7 @@ Return convention for a function called by a Python step:
 TCSeq reads the function's interface from the file (describe()), so the Python step shows it and
 pre-fills the bindings:
   - inputs: the parameters, with type hints (float/int → Number, str → String, bool → Boolean,
-    list → Array) and defaults (a parameter without default is required);
+    list → List) and defaults (a parameter without default is required);
   - outputs: the keys of the dict literals in the `return` statements, or "return";
   - descriptions: the docstring, Google style:
 
@@ -31,18 +32,14 @@ pre-fills the bindings:
 from __future__ import annotations
 
 import ast
-import importlib.util
-import inspect
 import os
 import re
-import sys
 from dataclasses import dataclass, field
 
 MODULES_DIR = os.path.abspath(os.environ.get("TCSEQ_MODULES") or
                               os.path.join(os.path.dirname(os.path.dirname(__file__)), "modules"))
 
-_cache = {}     # name -> (mtime, module | ModuleError)
-_trees = {}     # name -> ast of the loaded source (interface analysis, no linecache staleness)
+_cache = {}     # name -> (mtime, {function: ast node} | ModuleError)
 
 
 class ModuleError(Exception):
@@ -60,8 +57,9 @@ def list_modules() -> list[str]:
                   if f.endswith(".py") and not f.startswith("_"))
 
 
-def load(name: str):
-    """Return the module, (re)loading it if the file changed. Raises ModuleError."""
+def load(name: str) -> dict:
+    """The public functions of the module, {name: ast node}, read again if the file changed: the
+    `def` at the top level of the file. The file is never executed here. Raises ModuleError."""
     name = (name or "").strip()
     if not name:
         raise ModuleError("no module")
@@ -71,55 +69,37 @@ def load(name: str):
     except OSError:
         raise ModuleError(f"module '{name}' not found in {MODULES_DIR}")
     hit = _cache.get(name)
-    if hit and hit[0] == mtime:
-        if isinstance(hit[1], ModuleError):
-            raise hit[1]
-        return hit[1]
-    if MODULES_DIR not in sys.path:            # modules may import each other
-        sys.path.insert(0, MODULES_DIR)
-    spec = importlib.util.spec_from_file_location(f"tcseq_user.{name}", p)
-    mod = importlib.util.module_from_spec(spec)
-    dwb = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True      # no __pycache__ in the user's folder (and no watcher noise)
-    try:
-        spec.loader.exec_module(mod)
-    except SyntaxError as e:
-        err = ModuleError(f"{name}.py line {e.lineno}: {e.msg}")
-        _cache[name] = (mtime, err)
-        raise err
-    except Exception as e:
-        err = ModuleError(f"{name}.py failed to load: {type(e).__name__}: {e}")
-        _cache[name] = (mtime, err)
-        raise err
-    finally:
-        sys.dont_write_bytecode = dwb
-    _cache[name] = (mtime, mod)
-    try:
-        with open(p, encoding="utf-8") as fh:
-            _trees[name] = ast.parse(fh.read())
-    except Exception:
-        _trees.pop(name, None)
-    return mod
+    if not hit or hit[0] != mtime:
+        try:
+            with open(p, "rb") as fh:
+                tree = ast.parse(fh.read())
+            hit = (mtime, {n.name: n for n in tree.body
+                           if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")})
+        except SyntaxError as e:
+            hit = (mtime, ModuleError(f"{name}.py line {e.lineno}: {e.msg}"))
+        except (OSError, ValueError) as e:
+            hit = (mtime, ModuleError(f"{name}.py cannot be read: {e}"))
+        _cache[name] = hit
+    if isinstance(hit[1], ModuleError):
+        raise hit[1]
+    return hit[1]
 
 
 def functions(name: str) -> dict:
     """Public functions defined in the module: {name: (signature, first doc line)}."""
-    mod = load(name)
     out = {}
-    for n, obj in vars(mod).items():
-        if n.startswith("_") or not inspect.isfunction(obj) or obj.__module__ != mod.__name__:
-            continue
-        doc = (inspect.getdoc(obj) or "").strip().splitlines()
-        out[n] = (f"{n}{inspect.signature(obj)}", doc[0] if doc else "")
+    for n, fdef in load(name).items():
+        doc = (ast.get_docstring(fdef) or "").strip().splitlines()
+        ret = f" -> {ast.unparse(fdef.returns)}" if fdef.returns else ""
+        out[n] = (f"{n}({ast.unparse(fdef.args)}){ret}", doc[0] if doc else "")
     return out
 
 
 def get_function(module: str, function: str):
-    mod = load(module)
-    fn = getattr(mod, (function or "").strip(), None)
-    if not callable(fn) or (function or "").startswith("_"):
+    fdef = load(module).get((function or "").strip())
+    if fdef is None:
         raise ModuleError(f"{module}.{function} not found")
-    return fn
+    return fdef
 
 
 def error(module: str, function: str | None = None) -> str | None:
@@ -134,11 +114,6 @@ def error(module: str, function: str | None = None) -> str | None:
     return None
 
 
-def call(module: str, function: str, args=(), kwargs=None) -> dict:
-    out = get_function(module, function)(*args, **(kwargs or {}))
-    return out if isinstance(out, dict) else {"return": out}
-
-
 # ---------------------------------------------------------------------------
 # Function interface, read from the source file
 # ---------------------------------------------------------------------------
@@ -146,7 +121,7 @@ def call(module: str, function: str, args=(), kwargs=None) -> dict:
 @dataclass
 class Port:
     name: str
-    type: str = ""            # TCSeq type (Number/String/Boolean/Array) or "" = any
+    type: str = ""            # TCSeq type (Number/String/Boolean/List) or "" = any
     description: str = ""
     default: object = None
     required: bool = False
@@ -167,7 +142,7 @@ class FuncInfo:
 
 _TYPES = {"float": "Number", "int": "Number", "number": "Number", "complex": "Number",
           "str": "String", "string": "String", "bool": "Boolean", "boolean": "Boolean",
-          "list": "Array", "tuple": "Array", "sequence": "Array", "array": "Array"}
+          "list": "List", "tuple": "List", "sequence": "List", "array": "List"}
 _SECTIONS = {"args": "in", "arguments": "in", "parameters": "in", "params": "in", "inputs": "in",
              "returns": "out", "return": "out", "outputs": "out", "yields": "skip", "raises": "skip",
              "example": "skip", "examples": "skip", "note": "skip", "notes": "skip"}
@@ -175,11 +150,15 @@ _SECTION_RE = re.compile(r"^(\w+)\s*:\s*$")
 _ENTRY_RE = re.compile(r"^(\w+)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$")
 
 
-def ts_type(ann) -> str:
-    if ann is None or ann is inspect.Parameter.empty:
-        return ""
-    s = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
-    s = s.strip().lower().replace("typing.", "")
+class Source(str):
+    """A default that is not a constant (e.g. math.pi): shown as it is written."""
+    def __repr__(self):
+        return str(self)
+
+
+def ts_type(text) -> str:
+    """TCSeq type of a type hint, or of the type written in a docstring."""
+    s = (text or "").strip().strip("'\"").lower().replace("typing.", "")
     s = re.split(r"[\[|]", s)[0].strip()
     return _TYPES.get(s, "")
 
@@ -192,7 +171,7 @@ def _type_of_value(v) -> str:
     if isinstance(v, str):
         return "String"
     if isinstance(v, (list, tuple)):
-        return "Array"
+        return "List"
     return ""
 
 
@@ -251,36 +230,29 @@ def _returns(fdef):
 
 def describe(module: str, function: str) -> FuncInfo:
     """Interface of module.function read from the file (signature, hints, docstring, returns)."""
-    fn = get_function(module, function)
-    function = function.strip()
-    info = FuncInfo(module, function)
-    summary, details, din, dout, out_text = _parse_doc(inspect.getdoc(fn) or "")
+    fdef = get_function(module, function)
+    info = FuncInfo(module, function.strip(), line=fdef.lineno)
+    summary, details, din, dout, out_text = _parse_doc(ast.get_docstring(fdef) or "")
     info.summary, info.details = summary, details
     docs_in = {n: (t, d) for n, t, d in din}
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        sig = None
-    if sig is not None:
-        for prm in sig.parameters.values():
-            if prm.kind in (prm.VAR_POSITIONAL, prm.VAR_KEYWORD):
-                info.varargs = True
-                continue
-            dt, dd = docs_in.get(prm.name, ("", ""))
-            has_def = prm.default is not inspect.Parameter.empty
-            typ = ts_type(prm.annotation) or ts_type(dt) or (_type_of_value(prm.default) if has_def else "")
-            info.inputs.append(Port(prm.name, typ, dd, prm.default if has_def else None, not has_def))
-    fdef = None
-    tree = _trees.get(module.strip())
-    if tree is not None:
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function:
-                fdef = node
-    keys, plain = _returns(fdef) if fdef is not None else ([], False)
-    info.line = fdef.lineno if fdef is not None else 0
-    ret_ann = sig.return_annotation if sig is not None else inspect.Signature.empty
-    ret_is_dict = (ret_ann if isinstance(ret_ann, str) else getattr(ret_ann, "__name__", "")).lower() \
-        .startswith("dict")
+    a = fdef.args
+    info.varargs = a.vararg is not None or a.kwarg is not None
+    pos = a.posonlyargs + a.args
+    defaults = [None] * (len(pos) - len(a.defaults)) + a.defaults + a.kw_defaults
+    for arg, default in zip(pos + a.kwonlyargs, defaults):
+        dt, dd = docs_in.get(arg.arg, ("", ""))
+        value = None
+        if default is not None:
+            try:
+                value = ast.literal_eval(default)
+            except ValueError:
+                value = Source(ast.unparse(default))
+        typ = ts_type(ast.unparse(arg.annotation)) if arg.annotation else ""
+        typ = typ or ts_type(dt) or ("" if isinstance(value, Source) else _type_of_value(value))
+        info.inputs.append(Port(arg.arg, typ, dd, value, default is None))
+    keys, plain = _returns(fdef)
+    ret = ast.unparse(fdef.returns).strip("'\"") if fdef.returns else ""
+    ret_is_dict = ret.lower().replace("typing.", "").startswith("dict")
     doc_keys = [(n, t, d) for n, t, d in dout if n.lower() not in _TYPES]
     if keys or ret_is_dict or (doc_keys and not plain):
         info.returns_dict = True
@@ -288,8 +260,8 @@ def describe(module: str, function: str) -> FuncInfo:
         for k in keys + [n for n, _, _ in doc_keys if n not in keys]:
             t, d = docs_out.get(k, ("", ""))
             info.outputs.append(Port(k, ts_type(t), d))
-    elif plain or dout or out_text or (ret_ann not in (inspect.Signature.empty, None, "None")):
-        typ = ts_type(ret_ann)
+    elif plain or dout or out_text or ret not in ("", "None"):
+        typ = ts_type(ret)
         desc = out_text
         if dout and dout[0][0].lower() in _TYPES:          # "str: the serial"
             typ = typ or _TYPES[dout[0][0].lower()]

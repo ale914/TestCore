@@ -1,4 +1,4 @@
-"""Demo workspace: RF PA characterization (TestCore spec §2) + default UUT flow."""
+"""Demo workspace: RF PA characterization (TestCore spec §2) + default flow."""
 
 from .model import Bench, Sequence, SeqFile, Step, Variable, Workspace
 
@@ -19,9 +19,8 @@ def make_bench():
     inst = {name: {"driver": "drivers/rfsim.py", "options": {"role": name}, "resources": r}
             for name, r in res.items()}
     bench = Bench("RF-BENCH-01", inst, [
-        _v("Bench", "station", "String", "RF-BENCH-01"),
-        _v("Bench", "cable_loss_db", "Number", 0.8),
-        _v("Bench", "max_temp", "Number", 85.0),
+        _v("BenchVars", "cable_loss_db", "Number", 0.8),
+        _v("BenchVars", "max_temp", "Number", 85.0),
     ])
     bench.report = "scripts/report_csv.py"      # CSV report at the end of every run
     # Corrections (data/…): RF losses at a frequency from s2p files, the drop of the supply cable
@@ -30,6 +29,7 @@ def make_bench():
         "pm2_out": "value - s21(x, 's2p/coupler_fwd.s2p', 's2p/cable_A.s2p')",
         "vdd_cable": "value - 0.05 * x",
     }
+    bench.python = {"interpreter": ".venv/Scripts/python.exe", "timeout_s": 10}     # the Python steps
     return bench
 
 
@@ -54,7 +54,7 @@ def make_client():
     main.groups["Main"] = [
         S("Comment", "Frequency sweep: ramp to target power, then run the tests",
           details="below target the tests are not run"),
-        S("Log", "Start", text="UUT {Params.serial} on {Bench.station}: {len(read_list('freqs.txt'))} frequencies"),
+        S("Log", "Start", text="UUT {Params.serial}: {len(read_list('freqs.txt'))} frequencies"),
         S("ForEach", "For each frequency", var="Locals.f", items='read_list("freqs.txt")'),
         S("Write", "Set frequency", instrument="vsg", resource="FREQ", value="Locals.f"),
         S("Sub Sequence", "Ramp to target", sequence="Ramp",
@@ -77,8 +77,8 @@ def make_client():
           mode="Resource", resource="CURRENT", unit="A", comp="LE", high="3", target="Locals.idd"),
         S("Test", "Drain voltage at the UUT", result="vdd_uut", instrument="psu1", mode="Resource",
           resource="VOLTAGE", unit="V", comp="LOG", corr="vdd_cable", corr_at="Locals.idd"),
-        S("Test", "DUT temperature", result="temp", instrument="temp1",
-          mode="Resource", resource="TEMP", unit="°C", comp="LT", high="Bench.max_temp"),
+        S("Test", "UUT temperature", result="temp", instrument="temp1",
+          mode="Resource", resource="TEMP", unit="°C", comp="LT", high="BenchVars.max_temp"),
         S("Else", "Else"),
         S("Log", "Target not reached", precondition="not TC.tripped",
           text="Target not reached at {Locals.f/1e6} MHz (pm1 = {round(Locals.p_out, 2)} dBm)"),
@@ -137,9 +137,9 @@ def make_client():
 
 def make_flow():
     run = Sequence("Run", "Entry point: one UUT, sequential execution. Cleanup always closes the DB "
-                          "record with the UUT result and releases the bench.")
+                          "record with the UUT outcome and releases the bench.")
     run.groups["Setup"] = [
-        S("Hook", "StationSetup", hook="StationSetup", params={}),
+        S("Hook", "BenchSetup", hook="BenchSetup", params={}),
     ]
     run.groups["Main"] = [
         S("Hook", "BeforeUUT", hook="BeforeUUT", params={"serial": "FileVars.serial"}),
@@ -148,10 +148,10 @@ def make_flow():
         S("Hook", "AfterUUT", hook="AfterUUT", params={}),
     ]
     run.groups["Cleanup"] = [
-        S("DB Close", "Close DB run (UUT result)", status="uut_status()"),
-        S("Hook", "StationCleanup", hook="StationCleanup", params={}),
+        S("DB Close", "Close DB run (UUT outcome)", status="uut_outcome()"),
+        S("Hook", "BenchCleanup", hook="BenchCleanup", params={}),
     ]
-    setup = Sequence("StationSetup", "Default: lock and initialize the whole bench. The test sequence "
+    setup = Sequence("BenchSetup", "Default: lock and initialize the whole bench. The test sequence "
                                      "file may override it (e.g. warm-up, self-check, config files).")
     setup.locals = [_v("Locals", "idn", "String", ""), _v("Locals", "t_amb", "Number", 0.0)]
     setup.groups["Main"] = [
@@ -162,7 +162,7 @@ def make_flow():
         S("Read", "Ambient temperature", instrument="temp1", resource="TEMP", target="Locals.t_amb"),
         S("Tag", "Ambient", key="ambient_temp_C", value="round(Locals.t_amb, 1)"),
     ]
-    cleanup = Sequence("StationCleanup", "Default: release the bench (TC applies safe_state).")
+    cleanup = Sequence("BenchCleanup", "Default: release the bench (TC applies safe_state).")
     cleanup.groups["Main"] = [
         S("Release", "Release bench"),
     ]
@@ -171,17 +171,17 @@ def make_flow():
     pre.params = [_v("Params", "serial", "String", "", "out", False, "Serial entered by the operator")]
     pre.locals = [_v("Locals", "proposed", "String", "")]
     pre.groups["Main"] = [
-        S("Python", "Propose serial", module="station_utils", function="next_serial",
+        S("Python", "Propose serial", module="serials", function="next_serial",
           inputs={"last": "FileVars.last_serial"}, outputs={"return": "Locals.proposed"}),
         S("Message", "UUT serial", text="UUT serial number", buttons="OK/Cancel",
           target="Params.serial", default="Locals.proposed"),
         S("Assign", "Remember serial", target="FileVars.last_serial", expr="Params.serial"),
     ]
-    post = Sequence("AfterUUT", "Default: log the UUT result.")
-    post.groups["Main"] = [S("Log", "UUT result", text="UUT {FileVars.serial}: {uut_status()}")]
+    post = Sequence("AfterUUT", "Default: log the UUT outcome.")
+    post.groups["Main"] = [S("Log", "UUT outcome", text="UUT {FileVars.serial}: {uut_outcome()}")]
     last = _v("FileVars", "last_serial", "String", "")
     last.persistent = True
-    return SeqFile("default.tcflow", "flow", [
+    return SeqFile("flow.tcseq", "flow", [
         _v("FileVars", "serial", "String", ""),
         last,
     ], [run, setup, pre, post, cleanup], entry="Run")

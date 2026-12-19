@@ -1,11 +1,11 @@
-"""Station state: the values of the "Keep between runs" variables, saved automatically.
+"""Kept values: the values of the "Keep between runs" variables, saved automatically.
 
-At the end of a run the final value of every persistent FileVars / Bench variable is written to a
+At the end of a run the final value of every persistent FileVars / BenchVars variable is written to a
 small JSON file, separate from the sequence files and from bench.json: those keep the declared
 values (configuration), the state file keeps what changes run after run (last serial, counters).
 On load the kept values become the start values of the next run.
 
-Location: TCSEQ_STATE, otherwise state/station_state.json next to the program.
+Location: TCSEQ_STATE, otherwise state/kept_values.json next to the program.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from .model import coerce
 
 STATE_PATH = os.path.abspath(os.environ.get("TCSEQ_STATE") or
                              os.path.join(os.path.dirname(os.path.dirname(__file__)), "state",
-                                          "station_state.json"))
+                                          "kept_values.json"))
 
 
 def _stores(ws):
@@ -52,7 +52,7 @@ def load(ws, path=None):
     applied = []
     for section, key, variables in _stores(ws):
         saved = data.get(section, {}).get(key, {})
-        scope = "FileVars" if section == "files" else "Bench"
+        scope = "FileVars" if section == "files" else "BenchVars"
         for v in variables:
             if v.persistent and v.name in saved:
                 try:

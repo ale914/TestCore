@@ -1,0 +1,117 @@
+{
+  "name": "RF-BENCH-01",
+  "instruments": {
+    "vsg": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "vsg"
+      },
+      "resources": [
+        "FREQ",
+        "POWER",
+        "OUTPUT",
+        "MOD_TYPE"
+      ]
+    },
+    "sa": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "sa"
+      },
+      "resources": [
+        "FREQ",
+        "SPAN",
+        "RBW",
+        "MARKER"
+      ]
+    },
+    "osc1": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "osc1"
+      },
+      "resources": [
+        "CH1",
+        "CH2",
+        "TIMEBASE"
+      ]
+    },
+    "pm1": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "pm1"
+      },
+      "resources": [
+        "POWER"
+      ]
+    },
+    "pm2": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "pm2"
+      },
+      "resources": [
+        "POWER"
+      ]
+    },
+    "pm3": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "pm3"
+      },
+      "resources": [
+        "POWER"
+      ]
+    },
+    "pm4": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "pm4"
+      },
+      "resources": [
+        "POWER"
+      ]
+    },
+    "psu1": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "psu1"
+      },
+      "resources": [
+        "VOLTAGE",
+        "CURRENT",
+        "OUTPUT"
+      ]
+    },
+    "temp1": {
+      "driver": "drivers/rfsim.py",
+      "options": {
+        "role": "temp1"
+      },
+      "resources": [
+        "TEMP"
+      ]
+    }
+  },
+  "variables": [
+    {
+      "name": "cable_loss_db",
+      "type": "Number",
+      "value": 0.8
+    },
+    {
+      "name": "max_temp",
+      "type": "Number",
+      "value": 85.0
+    }
+  ],
+  "report": "scripts/report_csv.py",
+  "corrections": {
+    "pm2_out": "value - s21(x, 's2p/coupler_fwd.s2p', 's2p/cable_A.s2p')",
+    "vdd_cable": "value - 0.05 * x"
+  },
+  "python": {
+    "interpreter": ".venv/Scripts/python.exe",
+    "timeout_s": 10
+  }
+}
